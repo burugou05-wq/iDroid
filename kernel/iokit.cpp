@@ -533,32 +533,77 @@ bool conforms(const Node& n, const std::string& cls);
 // IOResources, its provider (IONetworkingFamily matches it there).
 void add_network_stack() {
   int resources = -1;
+  int stack = -1;
+  bool has_wifi = false;
   uint64_t top = 0;
   for (size_t i = 0; i < g_nodes.size(); ++i) {
-    if (g_nodes[i].cls == "IONetworkStack") return;
+    if (g_nodes[i].cls == "IONetworkStack") stack = static_cast<int>(i);
+    if (g_nodes[i].cls == "IO80211Interface") has_wifi = true;
     if (resources < 0 && g_nodes[i].cls == "IOResources") resources = static_cast<int>(i);
     if (g_nodes[i].id > top) top = g_nodes[i].id;
   }
-  if (resources < 0) return;
   auto str = [](const char* s) {
     Value v;
     v.t = Value::kString;
     v.s = s;
     return v;
   };
-  Node n;
-  n.name = n.cls = "IONetworkStack";
-  n.chain = {"IONetworkStack", "IOService", "IORegistryEntry", "OSObject"};
-  n.id = top + 1;
-  n.planes = 1;
-  n.props.t = Value::kDict;
-  n.props.dict = {{"IOClass", str("IONetworkStack")},
-                  {"IOProviderClass", str("IOResources")},
-                  {"IOMatchCategory", str("IONetworkStack")},
-                  {"IOUserClientClass", str("IONetworkStackUserClient")}};
-  n.parent = resources;
-  g_nodes[resources].children.push_back(static_cast<int>(g_nodes.size()));
-  g_nodes.push_back(std::move(n));
+  auto num32 = [](uint32_t x) {
+    Value v;
+    v.t = Value::kNumber;
+    v.num = x;
+    v.bits = 32;
+    return v;
+  };
+  auto flag = [](bool b) {
+    Value v;
+    v.t = Value::kBool;
+    v.b = b;
+    return v;
+  };
+  if (stack < 0) {
+    if (resources < 0) return;
+    Node n;
+    n.name = n.cls = "IONetworkStack";
+    n.chain = {"IONetworkStack", "IOService", "IORegistryEntry", "OSObject"};
+    n.id = ++top;
+    n.planes = 1;
+    n.props.t = Value::kDict;
+    n.props.dict = {{"IOClass", str("IONetworkStack")},
+                    {"IOProviderClass", str("IOResources")},
+                    {"IOMatchCategory", str("IONetworkStack")},
+                    {"IOUserClientClass", str("IONetworkStackUserClient")}};
+    n.parent = resources;
+    stack = static_cast<int>(g_nodes.size());
+    g_nodes[resources].children.push_back(stack);
+    g_nodes.push_back(std::move(n));
+  }
+  if (!has_wifi) {
+    static const uint8_t kMac[6] = {0x02, 0x1d, 0x00, 0x00, 0x00, 0x01};
+    Value mac;
+    mac.t = Value::kData;
+    mac.s.assign(reinterpret_cast<const char*>(kMac), sizeof kMac);
+    Node en0;
+    en0.name = "en0";
+    en0.cls = "IO80211Interface";
+    en0.chain = {"IO80211Interface", "IOEthernetInterface", "IONetworkInterface",
+                 "IOService", "IORegistryEntry", "OSObject"};
+    en0.id = ++top;
+    en0.planes = 1;
+    en0.props.t = Value::kDict;
+    en0.props.dict = {{"IOClass", str("IO80211Interface")},
+                      {"BSD Name", str("en0")},
+                      {"BSD Unit", num32(0)},
+                      {"IOInterfaceType", num32(6)},
+                      {"IOInterfaceUnit", num32(0)},
+                      {"IOPrimaryInterface", flag(true)},
+                      {"IOBuiltin", flag(true)},
+                      {"IOMACAddress", std::move(mac)}};
+    en0.parent = stack;
+    int idx = static_cast<int>(g_nodes.size());
+    g_nodes[stack].children.push_back(idx);
+    g_nodes.push_back(std::move(en0));
+  }
 }
 
 // The SMC's keys endpoint, which every device has and the firmware's daemons open without

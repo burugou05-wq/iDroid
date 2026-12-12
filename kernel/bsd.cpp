@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // BSD system calls.
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <linux/futex.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -1234,6 +1238,93 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         case 0x40046501u:  // SIOCGKEVID: the id of the last event
           if (a[2]) memset(gp<void>(a[2]), 0, 4);
           return Sys::ok();
+        case 0x80206910u:  // SIOCSIFFLAGS
+        case 0x8040691au:  // SIOCAIFADDR
+        case 0x80206919u:  // SIOCDIFADDR
+        case 0x8020690cu:  // SIOCSIFADDR
+        case 0x80206916u:  // SIOCSIFNETMASK
+        case 0x80206934u:  // SIOCSIFMTU
+          return Sys::ok();
+        case 0xc0206911u:  // SIOCGIFFLAGS
+        case 0xc0206921u:  // SIOCGIFADDR
+        case 0xc0206923u:  // SIOCGIFBRDADDR
+        case 0xc0206925u:  // SIOCGIFNETMASK
+        case 0xc0206933u: {  // SIOCGIFMTU
+          struct DarwinIfreq {
+            char name[16];
+            uint8_t ifru[16];
+          };
+          static_assert(sizeof(DarwinIfreq) == 32);
+          if (!vm::range_in_guest(a[2], sizeof(DarwinIfreq))) return Sys::fail(d::EFAULT_);
+          DarwinIfreq req{};
+          memcpy(&req, gp<void>(a[2]), sizeof req);
+          req.name[15] = 0;
+          const bool is_en0 = !strcmp(req.name, "en0");
+          const bool is_lo0 = !strcmp(req.name, "lo0");
+          if (!is_en0 && !is_lo0) return Sys::fail(d::ENXIO_);
+          memset(req.ifru, 0, sizeof req.ifru);
+          auto host_en0 = [](uint32_t& ip, uint32_t& mask, uint32_t& brd) {
+            ip = htonl(0x0a00020f);
+            mask = htonl(0xffffff00);
+            brd = htonl(0x0a0002ff);
+            ifaddrs* list = nullptr;
+            if (getifaddrs(&list) != 0 || !list) return;
+            for (ifaddrs* p = list; p; p = p->ifa_next) {
+              if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+              if ((p->ifa_flags & (IFF_UP | IFF_RUNNING | IFF_LOOPBACK)) != (IFF_UP | IFF_RUNNING)) continue;
+              ip = reinterpret_cast<const sockaddr_in*>(p->ifa_addr)->sin_addr.s_addr;
+              mask = p->ifa_netmask ? reinterpret_cast<const sockaddr_in*>(p->ifa_netmask)->sin_addr.s_addr
+                                    : htonl(0xffffff00);
+              brd = (p->ifa_ifu.ifu_broadaddr && (p->ifa_flags & IFF_BROADCAST))
+                        ? reinterpret_cast<const sockaddr_in*>(p->ifa_ifu.ifu_broadaddr)->sin_addr.s_addr
+                        : (ip | ~mask);
+              if (!strncmp(p->ifa_name, "wlan", 4)) break;
+            }
+            freeifaddrs(list);
+          };
+          uint32_t cmd = static_cast<uint32_t>(a[1]);
+          if (cmd == 0xc0206911u) {
+            int16_t flags = is_en0 ? static_cast<int16_t>(0x8863) : static_cast<int16_t>(0x8049);
+            memcpy(req.ifru, &flags, sizeof flags);
+          } else if (cmd == 0xc0206933u) {
+            int32_t mtu = is_en0 ? 1500 : 16384;
+            memcpy(req.ifru, &mtu, sizeof mtu);
+          } else {
+            uint32_t ip = htonl(INADDR_LOOPBACK), mask = htonl(0xff000000u), brd = htonl(INADDR_LOOPBACK);
+            if (is_en0) host_en0(ip, mask, brd);
+            uint32_t addr = (cmd == 0xc0206921u) ? ip : (cmd == 0xc0206925u ? mask : brd);
+            req.ifru[0] = 16;  // sin_len
+            req.ifru[1] = 2;   // AF_INET
+            memcpy(req.ifru + 4, &addr, 4);
+          }
+          memcpy(gp<void>(a[2]), &req, sizeof req);
+          return Sys::ok();
+        }
+        case 0xc0306938u: {  // SIOCGIFMEDIA (64-bit: 48 bytes)
+          struct DarwinIfMediaReq {
+            char name[16];
+            int32_t current;
+            int32_t mask;
+            int32_t status;
+            int32_t active;
+            int32_t count;
+            uint32_t pad;
+            uint64_t ulist;
+          };
+          static_assert(sizeof(DarwinIfMediaReq) == 48);
+          if (!vm::range_in_guest(a[2], sizeof(DarwinIfMediaReq))) return Sys::fail(d::EFAULT_);
+          DarwinIfMediaReq req{};
+          memcpy(&req, gp<void>(a[2]), sizeof req);
+          req.name[15] = 0;
+          if (strcmp(req.name, "en0") != 0 && strcmp(req.name, "lo0") != 0) return Sys::fail(d::ENXIO_);
+          req.current = 0x20;  // IFM_ETHER
+          req.active = 0x20;
+          req.mask = 0;
+          req.status = 0x3;    // IFM_AVALID | IFM_ACTIVE
+          req.count = 0;
+          memcpy(gp<void>(a[2]), &req, sizeof req);
+          return Sys::ok();
+        }
       }
       if (struct stat img; (static_cast<uint32_t>(a[1]) & 0xff00) == ('d' << 8) &&
                            fd_is_disk(static_cast<int>(a[0]), &img)) {
