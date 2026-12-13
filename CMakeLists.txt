@@ -8,7 +8,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti
-                    -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
+                    -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+                    -O3 -march=armv8.7-a -flto=thin)
 
 add_executable(ikernel
   kernel/main.cpp
@@ -49,4 +50,4 @@ add_executable(ikernel
   kernel/kevent.cpp
 )
 target_include_directories(ikernel PRIVATE kernel)
-target_link_options(ikernel PRIVATE -static)
+target_link_options(ikernel PRIVATE -static -flto=thin)

@@ -38,10 +38,19 @@ build_lib() {
     # the pinned git source and build the unpatched library. Nothing says so; the build
     # succeeds, the library installs, and the runtime then refuses a device the patch took.
     gpu_check_m2v
+    local RUST_FEATS="+v8.7a,+lse,+rcpc,+rcpc2,+dotprod,+crc,+sha2,+sha3,+aes,+fp16,+i8mm,+bf16"
     (cd "$RVG" &&
-        cargo rustc --release --target $T -p reims-vgpu-c --lib --crate-type cdylib \
+        RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=$RUST_FEATS" \
+        CARGO_PROFILE_RELEASE_OPT_LEVEL="${CARGO_PROFILE_RELEASE_OPT_LEVEL:-3}" \
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}" \
+        CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-fat}" \
+        cargo rustc --offline --release --target $T -p reims-vgpu-c --lib --crate-type cdylib \
             --no-default-features --features vulkan -- -C link-arg=-Wl,-soname,libreims_vgpu.so &&
-        cargo build --release --target $T -p reims-vgpu-c -p reims-vgpu-vulkan \
+        RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=$RUST_FEATS" \
+        CARGO_PROFILE_RELEASE_OPT_LEVEL="${CARGO_PROFILE_RELEASE_OPT_LEVEL:-3}" \
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}" \
+        CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-fat}" \
+        cargo build --offline --release --target $T -p reims-vgpu-c -p reims-vgpu-vulkan \
             --no-default-features --features reims-vgpu-c/vulkan --bin reims-vgpu-compile)
     mkdir -p "$DIST/lib" "$DIST/bin" "$DIST/include"
     cp "$RVG/target/$T/release/libreims_vgpu_c.so" "$DIST/lib/libreims_vgpu.so"
@@ -141,7 +150,7 @@ build_host() {
     mkdir -p "$H/bin" "$H/lib"
     cp "$DIST/lib/libreims_vgpu.so" "$H/lib/"
     cp "$DIST/bin/reims-vgpu-compile" "$H/bin/"
-    "$CXX_aarch64_linux_android" -std=c++17 -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+    "$CXX_aarch64_linux_android" -std=c++17 -O3 -march=armv8.7-a -flto=thin -g -Wall -Wextra -Werror -Wno-unused-parameter \
         -I "$DIST/include" -I "$RVG/crates/reims-vgpu-graphics/include" -I "$RVG/guest/kext/src" \
         -I "$REPO/kernel" "$REPO/gpu/host/gpu-host.cpp" -o "$H/bin/gpu-host" \
         -L "$DIST/lib" -lreims_vgpu -lmediandk -lnativewindow -landroid -static-libstdc++ \
