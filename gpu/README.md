@@ -118,9 +118,9 @@ compiler to run (`xcrun: unable to find utility "metal"`); `RVG_COMMITTED_METALL
 environment takes the metallibs committed in the working copy instead, the path a Linux host always
 takes, whose record is checked against these sources the same way. It is the opt-in and nothing else:
 a Mac whose Xcode has a compiler that runs takes the committed metallibs too when the variable is
-set, and the build says so, because those are the ones it then links. The APK workflow sets it:
-with it the build script watches nothing of Xcode's, so the target directory the workflow keeps
-between runs is not built again on each runner.
+set, and the build says so, because those are the ones it then links. The APK workflow builds the
+library on a Linux runner, which takes them anyway; only the guest's parts and the Metal bundles
+are built on a Mac there.
 
 ## The development boot
 
@@ -287,8 +287,9 @@ one per line, which replaces the host's `-v` for that boot.
   `files/ikernel.log`.
 - `HOST_ENV='REIMS_VGPU_LOG=warn,reims_vgpu::trip=debug'`: the library's own times for
   each stage of a command buffer (it costs frame rate).
-- `ikernel --log frames`: besides the swaps, the calls made to the host a second, with
-  their time.
+- `ikernel --log frames`: besides the swaps, each process's `gpu calls:` line gives the
+  time spent in calls, the slowest selector and the count returning an error. Match the
+  host PID to the client in gpu-host's log. Completion waits (0x107) are excluded.
 - `tests/guest/metaltri.m` also builds and runs on a Mac against the Mac's Metal: what a
   test expects is worth checking there before the transport is blamed.
 

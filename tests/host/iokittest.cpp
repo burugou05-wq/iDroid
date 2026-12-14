@@ -25,6 +25,7 @@
 #include "../../kernel/iokit.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/iosurface.h"
+#include "../../kernel/log.h"
 #include "../../kernel/mig.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
@@ -72,7 +73,8 @@ Transfers& transfers() {
 }  // namespace proc
 
 namespace commpage {
-uint64_t absolute_time() { return 0; }
+static int time_reads;
+uint64_t absolute_time() { ++time_reads; return 0; }
 }  // namespace commpage
 
 namespace gpu {
@@ -399,6 +401,16 @@ static void test_touch_startup() {
   send(Input::kTouch, 1, 0, 2);
   expect("ready touchscreen receives both down and up", touch_down_tail != 0 && touch[2] > touch_down_tail, 1);
   expect("ready direct touch does not move the trackpad queue", pointer[2], pointer_tail);
+
+  const uint32_t saved = g_log_mask;
+  for (bool trace : {false, true}) {
+    g_log_mask = trace ? static_cast<uint32_t>(Log::kFrames) : 0;
+    commpage::time_reads = 0;
+    for (uint32_t phase : {0u, 1u, 2u}) send(Input::kTouch, 1, 0, phase);
+    expect(trace ? "only a move samples arrival time" : "one timestamp per touch event",
+           commpage::time_reads, trace ? 4 : 3);
+  }
+  g_log_mask = saved;
 }
 
 // A request that answers with one port: what it names.

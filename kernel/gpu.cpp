@@ -213,6 +213,43 @@ uint32_t g_generation = 0;        // bumped at the client's end: a connection of
 std::map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the window
 int g_opens = 0;  // the 'RGFX' connections this process holds
 
+// --log frames: this process's calls to the host. The completion thread's sleep is
+// left out. Keep the lock off the log write, and out of a fork's child.
+struct CallStats {
+  uint64_t since_us = 0, calls = 0, calls_us = 0, submits = 0, submits_us = 0, longest_us = 0, failed = 0;
+  uint32_t longest_selector = 0;
+};
+std::mutex g_calls_lock;
+CallStats g_calls;
+
+void note_call(uint32_t selector, int32_t result, uint64_t now_us, uint64_t us) {
+  CallStats report;
+  {
+    std::lock_guard<std::mutex> hold(g_calls_lock);
+    auto& s = g_calls;
+    if (!s.since_us) s.since_us = now_us;
+    ++s.calls;
+    s.calls_us += us;
+    if (result != 0) ++s.failed;
+    if (selector == 0x105) ++s.submits, s.submits_us += us;  // object creates and destroys
+    if (s.calls == 1 || us > s.longest_us) {
+      s.longest_us = us;
+      s.longest_selector = selector;
+    }
+    // Threads sample the clock before taking this lock, so an older call can arrive late.
+    // 乱序样本也要计数，先比较时间再做无符号减法。
+    if (now_us < s.since_us || now_us - s.since_us < 1000000) return;
+    report = s;
+    s = {};
+    s.since_us = now_us;
+  }
+  logf("gpu calls: %llu in %llu ms took %.1f ms (longest %.1f); of them %llu creates and destroys, %.1f ms; "
+       "host pid %d, longest selector %#x, %llu failed",
+       (unsigned long long)report.calls, (unsigned long long)((now_us - report.since_us) / 1000),
+       report.calls_us / 1e3, report.longest_us / 1e3, (unsigned long long)report.submits,
+       report.submits_us / 1e3, getpid(), report.longest_selector, (unsigned long long)report.failed);
+}
+
 int dial() {
   int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
   if (fd < 0) return -1;
@@ -601,6 +638,10 @@ void close(uint32_t type) {
 }
 
 void reset() {
+  {
+    std::lock_guard<std::mutex> hold(g_calls_lock);
+    g_calls = {};
+  }
   std::lock_guard<std::mutex> hold(g_lock);
   g_opens = 0;
   g_window = 0;  // vm::reset dropped it
@@ -617,6 +658,8 @@ void reset_after_fork() {
   new (&g_lock) std::mutex();
   new (&g_plain_lock) std::mutex();
   new (&g_ram_lock) std::mutex();
+  new (&g_calls_lock) std::mutex();
+  g_calls = {};
   if (g_host.empty()) {
     g_slot = -1;  // the parent's, by its pid in the table
   } else {
@@ -662,31 +705,15 @@ int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in
       std::lock_guard<std::mutex> hold(g_lock);
       if (g_opens == 0) return kIOReturnNotOpen;
     }
-    if (!log_on(Log::kFrames)) return host_method(selector, in, struct_in, struct_out_max, out, struct_out);
-    // --log frames: once a second while this process calls, how many calls of the bundle's
-    // went to the host and how long they took from here (the wait for completions apart: it
-    // is a thread's sleep), with the object creates and destroys (selector 0x105) named.
+    if (!log_on(Log::kFrames) || selector == kRgfxSelWaitCompletions)
+      return host_method(selector, in, struct_in, struct_out_max, out, struct_out);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     const int32_t r = host_method(selector, in, struct_in, struct_out_max, out, struct_out);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     const uint64_t us = static_cast<uint64_t>((t1.tv_sec - t0.tv_sec) * 1000000ll + (t1.tv_nsec - t0.tv_nsec) / 1000);
-    static std::mutex note_lock;
-    static uint64_t since_us = 0, calls = 0, calls_us = 0, submits = 0, submits_us = 0, longest_us = 0;
-    std::lock_guard<std::mutex> hold(note_lock);
     const uint64_t now_us = static_cast<uint64_t>(t1.tv_sec) * 1000000ull + static_cast<uint64_t>(t1.tv_nsec) / 1000;
-    if (selector != 0x107) {
-      if (!since_us) since_us = now_us;
-      ++calls, calls_us += us;
-      if (selector == 0x105) ++submits, submits_us += us;
-      if (us > longest_us) longest_us = us;
-      if (now_us - since_us >= 1000000) {
-        logf("gpu calls: %llu in %llu ms took %.1f ms (longest %.1f); of them %llu creates and destroys, %.1f ms",
-             (unsigned long long)calls, (unsigned long long)((now_us - since_us) / 1000), calls_us / 1e3,
-             longest_us / 1e3, (unsigned long long)submits, submits_us / 1e3);
-        since_us = now_us, calls = calls_us = submits = submits_us = longest_us = 0;
-      }
-    }
+    note_call(selector, r, now_us, us);
     return r;
   }
 

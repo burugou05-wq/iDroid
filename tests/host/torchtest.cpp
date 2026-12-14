@@ -28,6 +28,7 @@
 #include "../../kernel/battery.h"
 #include "../../kernel/hostlink.h"
 #include "../../kernel/pidfd.h"
+#include "../../kernel/sensors.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/torch.h"
@@ -58,6 +59,9 @@ void report(const Report&) {}
 namespace wifi {
 void report(const Report&) {}
 }  // namespace wifi
+namespace sensors {
+void report_location(const Report&) {}
+}  // namespace sensors
 }  // namespace idroid
 
 using namespace idroid;
