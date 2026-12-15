@@ -373,7 +373,7 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
 // queue policy: a faster guest (144 on a 120 Hz screen) would fill a FIFO.
 static pthread_mutex_t g_pace = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_committed = PTHREAD_COND_INITIALIZER;
-static int64_t g_pace_end, g_wait_ns;
+static int64_t g_pace_end, g_wait_ns, g_commit_deadline;
 static int g_drag, g_matched;
 static uintptr_t g_ticket, g_pending;  // late commits must not unblock a newer transaction
 static void (*g_on_commit)(ASurfaceTransaction*, void*, ASurfaceTransaction_OnCommit);
@@ -428,8 +428,10 @@ static int superseded(int fd) {
   const int matched = g_matched;
   const int queued = matched && next_is_frame(fd);
   if (g_pending && now < g_pace_end) {
-    int64_t limit = now + g_wait_ns;
-    if (limit > g_pace_end) limit = g_pace_end;
+    // Charge time spent drawing the next frame against the wait. A slow page transition
+    // must not start a fresh refresh-long timeout after the previous frame's deadline.
+    int64_t limit = g_commit_deadline < g_pace_end ? g_commit_deadline : g_pace_end;
+    if (now >= limit) g_pending = 0;
     struct timespec until = {limit / 1000000000, limit % 1000000000};
     while (g_pending) {
       if (pthread_cond_timedwait_monotonic_np(&g_committed, &g_pace, &until) != 0) {
@@ -519,7 +521,9 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
   ASurfaceTransaction* t = ASurfaceTransaction_create();
   if (buffer) {
     pthread_mutex_lock(&g_pace);
-    uintptr_t ticket = g_pace_end && mono_ns() < g_pace_end ? ++g_ticket : 0;
+    const int64_t now = g_pace_end ? mono_ns() : 0;
+    uintptr_t ticket = now < g_pace_end ? ++g_ticket : 0;
+    if (ticket) g_commit_deadline = now + g_wait_ns;
     g_pending = ticket;
     pthread_mutex_unlock(&g_pace);
     if (ticket) g_on_commit(t, (void*)ticket, on_commit);
@@ -1126,4 +1130,33 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorPos(
     ASurfaceTransaction_delete(t);
   }
   pthread_mutex_unlock(&g_lock);
+}
+
+// Whether a system listens at the panel link's socket (Kernel.panelAnswers): it takes the
+// connection, or its queue is full (EAGAIN: a nonblocking connect to a Unix socket never
+// waits for one). The socket is in the app's private directory; a peer that answers is
+// checked to be this app's user all the same.
+JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_listeningNative(JNIEnv* env, jclass cls,
+                                                                            jstring path) {
+  (void)cls;
+  struct sockaddr_un addr = {.sun_family = AF_UNIX};
+  const char* chars = (*env)->GetStringUTFChars(env, path, NULL);
+  if (!chars) return JNI_FALSE;
+  const size_t n = strlen(chars);
+  const int fits = n < sizeof addr.sun_path;
+  if (fits) memcpy(addr.sun_path, chars, n + 1);
+  (*env)->ReleaseStringUTFChars(env, path, chars);
+  if (!fits) return JNI_FALSE;
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (fd < 0) return JNI_FALSE;
+  jboolean answers = JNI_FALSE;
+  if (connect(fd, (struct sockaddr*)&addr, sizeof addr) == 0) {
+    struct ucred peer;
+    socklen_t len = sizeof peer;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == getuid()) answers = JNI_TRUE;
+  } else if (errno == EAGAIN) {
+    answers = JNI_TRUE;
+  }
+  close(fd);
+  return answers;
 }

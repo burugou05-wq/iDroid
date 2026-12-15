@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // The host's end of the device's panel. The phone has a display and a touch sensor wired
-// to the SoC; here both end at a TCP socket on the loopback interface, where host programs
-// (the Android app showing the screen, a tool beside it) take the frames the framebuffer
-// presents and send the touches the digitizer reports.
+// to the SoC; here both end at a socket, where host programs take the frames the framebuffer
+// presents and send the touches the digitizer reports. The Android app's is a Unix socket
+// in its private directory (--panel-socket), which only the app's own processes can reach:
+// any program on the phone can connect to a TCP port on the loopback interface and so read
+// the screen and touch it (#1521). A tool beside a shell's boot (tools/panel.py) uses TCP on
+// 127.0.0.1 (--panel-port, 27042 by default; the app's boots pass 0, none).
 //
 // Server to client, 16-byte headers:
 //   a frame: u32 'IDFB', u32 width, u32 height, u32 sequence, then width * height * 4
@@ -58,13 +61,13 @@
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
 //
-// The speaker ends at a second socket, on the port after the panel's. The audio driver in
-// the guest (guest/audio) writes what the audio server mixes for the built-in speaker to
-// /dev/idroid-audio: 16 bytes that say what the samples are (u32 'IDAU', u32 sample rate,
-// u32 channels, u32 bits per sample), then interleaved PCM, one write per IO cycle while
-// there is sound. The process that opens the device (audiomxd) serves the socket: a client
-// gets the 16 bytes, then the samples as they are played. One that does not keep up loses
-// whole cycles, never part of one.
+// The speaker ends at a second socket: --audio-socket, and on TCP the port after the
+// panel's. The audio driver in the guest (guest/audio) writes what the audio server mixes
+// for the built-in speaker to /dev/idroid-audio: 16 bytes that say what the samples are
+// (u32 'IDAU', u32 sample rate, u32 channels, u32 bits per sample), then interleaved PCM,
+// one write per IO cycle while there is sound. The process that opens the device
+// (audiomxd) serves the socket: a client gets the 16 bytes, then the samples as they are
+// played. One that does not keep up loses whole cycles, never part of one.
 //
 // The battery's fuel gauge uses a Unix socket in the Android app's private directory.
 // The host's battery (Android's BatteryManager) is the phone's. The client writes one 40-byte
@@ -98,6 +101,8 @@ namespace idroid::hostlink {
 
 inline constexpr int kDefaultPort = 27042;
 extern int g_port;        // --panel-port; 0: no socket
+extern const char* g_panel_socket;  // --panel-socket: the panel's Unix socket, or nullptr
+extern const char* g_audio_socket;  // --audio-socket: the speaker's Unix socket, or nullptr
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
 // The motion sensors, by their number in 'IDSR' and 'IDSN'.

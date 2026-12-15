@@ -61,7 +61,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class PanelView extends SurfaceView implements SurfaceHolder.Callback, PanelLink.Listener {
     /**
      * The rate to ask for with saver off: the guest's own, as it reports it
-     * (onRefreshRate). Never raised above it (see saverObserver).
+     * (onPower). Never raised above it (see saverObserver).
      */
     private volatile int requestedHz;
     private volatile boolean saverOn;  // saver as last applied; any thread
@@ -144,6 +144,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean surfaceReady;      // guarded by lock
     private SurfaceHolder externalHolder;  // guarded by lock; macOS external display when connected
     private int externalWidth, externalHeight;  // guarded by lock
+    private boolean surfaceCleared;    // guarded by lock
     private boolean trackpadDrawn;     // guarded by lock
     private volatile boolean panelOn = true;
     private BootStats stats;
@@ -161,6 +162,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             } else if (fresh) {
                 orientationSynced = false;
                 orientationSyncedBoot = null;
+                orientationResyncPosted = false;
                 readyStamp = 0;
                 resetOrientation = true;
             }
@@ -236,12 +238,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private long splashFade;           // guarded by lock; when it began to fade into the picture, or 0
     private boolean orientationSynced; // guarded by lock; resynced orientation once Home Screen appeared
     private static volatile BootStats orientationSyncedBoot;  // boot whose first Home Screen resync ran
+    private boolean orientationResyncPosted;  // guarded by lock; orientationResync is yet to run
+    private volatile Runnable onOrientationResynced;  // told on the main thread after orientationResync
     private long readyStamp;           // guarded by lock; last observed home-ready lastModified()
     private final Runnable orientationResync = () -> {
+        synchronized (lock) { orientationResyncPosted = false; }
         updateQuarterTurns(getWidth(), getHeight());
         PanelLink target;
         synchronized (lock) { target = link; }
         if (target != null) target.resyncOrientation();
+        Runnable told = onOrientationResynced;
+        if (told != null) told.run();
     };
     private final Runnable pendingRotationLayout = () -> {
         int w = getWidth(), h = getHeight();
@@ -290,8 +297,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         getContext().getContentResolver().registerContentObserver(
                 Settings.Global.getUriFor("low_power"), false, saverObserver);
-        int hz = requestedHz;
-        if (hz > 0) onRefreshRate(hz);
+        if (requestedHz > 0) applyRateNow();
     }
 
     @Override
@@ -334,6 +340,32 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (link != null) link.setDisplayQuarterTurns(q);
         onConnection(link, false);
+    }
+
+    /**
+     * Whether SpringBoard has been shown the panel's orientation since its Home Screen came up.
+     * It starts upright; any other orientation takes the re-send after the Home Screen
+     * appears (orientationResync), which a lock must not come before. Any thread.
+     */
+    boolean orientationSettled() {
+        synchronized (lock) { return quarterTurns == 0 || (orientationSynced && !orientationResyncPosted); }
+    }
+
+    /** Told (on the main thread) each time the panel has re-sent its orientation to SpringBoard. */
+    void onOrientationResynced(Runnable r) {
+        onOrientationResynced = r;
+    }
+
+    /**
+     * Shows SpringBoard the panel's orientation again (any thread): the resync after the Home
+     * Screen appeared went while an orientation lock held it (OrientationLockSync).
+     */
+    void resyncOrientation() {
+        post(() -> {
+            PanelLink target;
+            synchronized (lock) { target = link; }
+            if (target != null) target.resyncOrientation();
+        });
     }
 
     /** Recomputes orientation from Android's Display and syncs layer transform + guest HID orientation. */
@@ -469,6 +501,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         boolean hasExternal;
         synchronized (lock) {
             surfaceReady = true;
+            surfaceCleared = false;
             trackpadDrawn = false;
             downSince = SystemClock.uptimeMillis();  // nobody saw how long it has been down
             hasExternal = externalHolder != null;
@@ -488,6 +521,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         boolean hasExternal;
         synchronized (lock) {
             hasExternal = externalHolder != null;
+            surfaceCleared = false;
             if (hasExternal) trackpadDrawn = false;
         }
         if (!hasExternal) layoutScreen(width, height);
@@ -497,13 +531,20 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         endFling();
-        boolean hasExternal;
-        synchronized (lock) {
-            surfaceReady = false;
-            trackpadDrawn = false;
-            hasExternal = externalHolder != null;
+        if (ticking) {
+            ticking = false;
+            Choreographer.getInstance().removeFrameCallback(tick);
         }
-        if (!hasExternal) DisplayLink.surface(this, null);
+        boolean hasExternal;
+        synchronized (drawLock) {
+            synchronized (lock) {
+                surfaceReady = false;
+                surfaceCleared = false;
+                trackpadDrawn = false;
+                hasExternal = externalHolder != null;
+            }
+            if (!hasExternal) DisplayLink.surface(this, null);
+        }
     }
 
     /**
@@ -524,6 +565,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 externalHolder = holder;
                 externalWidth = width;
                 externalHeight = height;
+                if (targetChanged) surfaceCleared = false;
                 if (holder != null) {
                     trackpadDrawn = false;
                     activeView = view;
@@ -591,6 +633,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (w >= 2 * panelWidth) w = (float) Math.floor(w / panelWidth) * panelWidth;
         }
         h = w / displayAspect;
+        // A guest height rounded to an even point can leave a hairline at either
+        // edge. Use one rectangle for the layer, software frames and touch mapping.
+        if (!watch && !mac && zoomButton == null && Math.abs(width / displayAspect - height) <= width / 320f) {
+            w = width;
+            h = height;
+        }
         laidOutSize = hostSize;  // 0 where the rectangle is not made for the host's pictures
         float left = (width - w) / 2, top = (height - h) / 2;
         int l, t, r, b;
@@ -750,10 +798,26 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             // rectangle was made for makes it again (the first picture comes after the surface's
             // first layout; the app coming back to the front makes one too).
             if (byFrame) layoutByFrameSize();
+            boolean needCanvas;
+            long now;
+            float shown;
             synchronized (lock) {
                 target = externalHolder != null ? externalHolder : (surfaceReady ? getHolder() : null);
                 if (target == null) return;
                 showTrackpad = externalHolder != null && surfaceReady && !trackpadDrawn;
+                now = SystemClock.uptimeMillis();
+                shown = iosShown(now);
+                boolean empty = !failed && frame == null && splashStart == 0;
+                needCanvas = !empty || !surfaceCleared;
+                alpha = shown(now);
+                if (!failed && alpha > 0f && !orientationSynced) {
+                    orientationSynced = true;
+                    orientationResyncPosted = true;
+                    if (stats != null) orientationSyncedBoot = stats;
+                    triggerOrientationResync = true;
+                }
+            }
+            if (needCanvas) {
                 Canvas c = null;
                 try {
                     c = target.lockHardwareCanvas();
@@ -762,65 +826,60 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 }
                 if (c != null) {
                     try {
-                        c.drawColor(Color.BLACK);
-                        c.save();
-                        boolean turned = canPose();  // under the GPU's layer the panel lies flat
-                        if (posed && turned) c.concat(pose);
-                        if (away && turned) c.clipRect(0, 0, 0, 0);
-                        else if (watch) c.clipPath(outline); else c.clipRect(screen);
-                        long now = SystemClock.uptimeMillis();
-                        float shown = iosShown(now);
-                        if (failed) {
-                            // The boot ended and the Home Screen never came: the reason is the screen,
-                            // whatever the link still sends from a panel that answers but went nowhere.
-                            drawFailure(c);
-                        } else {
-                            // The frames the link brings are under the animation, which fades off them;
-                            // the GPU's layer is over it and fades in instead (placeLayer), the animation
-                            // whole under it.
-                            if (frame != null && panelOn && shown > 0) {
-                                if (quarterTurns == 0) {
-                                    c.drawBitmap(frame, null, screen, bitmapPaint);
-                                } else {
-                                    frameMatrix.reset();
-                                    frameMatrix.postTranslate(-frame.getWidth() / 2f, -frame.getHeight() / 2f);
-                                    frameMatrix.postRotate(quarterTurns == 1 ? 270f : (quarterTurns == 2 ? 180f : 90f));
-                                    float rw = (quarterTurns & 1) != 0 ? frame.getHeight() : frame.getWidth();
-                                    float rh = (quarterTurns & 1) != 0 ? frame.getWidth() : frame.getHeight();
-                                    frameMatrix.postScale(screen.width() / rw, screen.height() / rh);
-                                    frameMatrix.postTranslate(screen.centerX(), screen.centerY());
-                                    c.drawBitmap(frame, frameMatrix, bitmapPaint);
+                        synchronized (lock) {
+                            c.drawColor(Color.BLACK);
+                            c.save();
+                            boolean turned = canPose();  // under the GPU's layer the panel lies flat
+                            if (posed && turned) c.concat(pose);
+                            if (away && turned) c.clipRect(0, 0, 0, 0);
+                            else if (watch) c.clipPath(outline); else c.clipRect(screen);
+                            if (failed) {
+                                // The boot ended and the Home Screen never came: the reason is the screen,
+                                // whatever the link still sends from a panel that answers but went nowhere.
+                                drawFailure(c);
+                            } else {
+                                // The frames the link brings are under the animation, which fades off them;
+                                // the GPU's layer is over it and fades in instead (placeLayer), the animation
+                                // whole under it.
+                                if (frame != null && panelOn && shown > 0) {
+                                    if (quarterTurns == 0) {
+                                        c.drawBitmap(frame, null, screen, bitmapPaint);
+                                    } else {
+                                        frameMatrix.reset();
+                                        frameMatrix.postTranslate(-frame.getWidth() / 2f, -frame.getHeight() / 2f);
+                                        frameMatrix.postRotate(quarterTurns == 1 ? 270f : (quarterTurns == 2 ? 180f : 90f));
+                                        float rw = (quarterTurns & 1) != 0 ? frame.getHeight() : frame.getWidth();
+                                        float rh = (quarterTurns & 1) != 0 ? frame.getWidth() : frame.getHeight();
+                                        frameMatrix.postScale(screen.width() / rw, screen.height() / rh);
+                                        frameMatrix.postTranslate(screen.centerX(), screen.centerY());
+                                        c.drawBitmap(frame, frameMatrix, bitmapPaint);
+                                    }
                                 }
-                            }
-                            if (frame != null && panelOn && shown > 0 && canPose() && cursorVisible && cursorBitmap != null
-                                    && cursorPanelW > 0 && cursorPanelH > 0 && cursorW > 0 && cursorH > 0) {
-                                float sx = screen.width() / cursorPanelW;
-                                float sy = screen.height() / cursorPanelH;
-                                RectF dst = new RectF(
-                                        screen.left + cursorX * sx,
-                                        screen.top + cursorY * sy,
-                                        screen.left + (cursorX + cursorW) * sx,
-                                        screen.top + (cursorY + cursorH) * sy);
-                                if (shown < 1f) {
-                                    Paint cp = new Paint(bitmapPaint);
-                                    cp.setAlpha((int) (255 * shown));
-                                    c.drawBitmap(cursorBitmap, null, dst, cp);
-                                } else {
-                                    c.drawBitmap(cursorBitmap, null, dst, bitmapPaint);
+                                if (frame != null && panelOn && shown > 0 && canPose() && cursorVisible && cursorBitmap != null
+                                        && cursorPanelW > 0 && cursorPanelH > 0 && cursorW > 0 && cursorH > 0) {
+                                    float sx = screen.width() / cursorPanelW;
+                                    float sy = screen.height() / cursorPanelH;
+                                    RectF dst = new RectF(
+                                            screen.left + cursorX * sx,
+                                            screen.top + cursorY * sy,
+                                            screen.left + (cursorX + cursorW) * sx,
+                                            screen.top + (cursorY + cursorH) * sy);
+                                    if (shown < 1f) {
+                                        Paint cp = new Paint(bitmapPaint);
+                                        cp.setAlpha((int) (255 * shown));
+                                        c.drawBitmap(cursorBitmap, null, dst, cp);
+                                    } else {
+                                        c.drawBitmap(cursorBitmap, null, dst, bitmapPaint);
+                                    }
                                 }
+                                if (splashStart != 0) drawSplash(c, splashTime(now), frame != null ? 1 - shown : 1);
                             }
-                            if (splashStart != 0) drawSplash(c, splashTime(now), frame != null ? 1 - shown : 1);
+                            c.restore();
+                            surfaceCleared = !failed && frame == null && splashStart == 0;
                         }
-                        c.restore();
                     } finally {
                         try { target.unlockCanvasAndPost(c); } catch (IllegalStateException | IllegalArgumentException ignored) { }
                     }
-                }
-                alpha = shown(SystemClock.uptimeMillis());
-                if (!failed && alpha > 0f && !orientationSynced) {
-                    orientationSynced = true;
-                    if (stats != null) orientationSyncedBoot = stats;
-                    triggerOrientationResync = true;
                 }
             }
             if (triggerOrientationResync) {
@@ -1221,12 +1280,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     @Override
-    public void onPower(boolean on) {
-        panelOn = on;
+    public void onPower(PanelLink source, boolean on, int hz) {
+        // A stopped reader may finish a packet after the replacement has sent its state.
+        synchronized (lock) {
+            if (source != link) return;
+            panelOn = on;
+            // Keep the maximum reported rate until clearFailure resets it.
+            if (hz > requestedHz) requestedHz = hz;
+        }
+        if (hz > 0) applyRateNow();
         placeLayer();
         draw();
         refreshControls();
-        post(() -> keepScreenOn(on));
+        post(() -> {
+            if (source == link) keepScreenOn(panelOn);
+        });
     }
 
     /** Whether iOS's screen is on (its side button, Auto-Lock). */
@@ -1250,22 +1318,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
-    /**
-     * iOS draws `hz` times a second at most: this window asks for the mode of the screen that
-     * refreshes so (the slowest that is fast enough, of those as large as the one it is in),
-     * and the layer of the GPU's pictures for that rate. What the system gives is its to say.
-     * Battery saver caps those requests at 60 Hz while it is on and lets them back to
-     * the guest's own rate when it goes off (saverObserver); the guest's own beat,
-     * set at boot to the capped peak, does not move.
-     */
-    @Override
-    public void onRefreshRate(int hz) {
-        // Heard again at each panel power change: never back below the most this
-        // guest has reported (clearFailure resets it between boots).
-        if (hz > requestedHz) requestedHz = hz;
-        applyRateNow();
-    }
-
     /** Whether battery saver is on now. */
     private boolean saverOnNow() {
         PowerManager pm = getContext().getSystemService(PowerManager.class);
@@ -1280,7 +1332,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return requestedHz > 0 ? Math.min(hz, requestedHz) : hz;
     }
 
-    /** Asks for the rate the display allows now. Any thread. */
+    /**
+     * iOS draws `hz` times a second at most: this window asks for the mode of the screen that
+     * refreshes so (the slowest that is fast enough, of those as large as the one it is in),
+     * and the layer of the GPU's pictures for that rate. What the system gives is its to say.
+     * Battery saver caps those requests at 60 Hz while it is on and lets them back to
+     * the guest's own rate when it goes off (saverObserver); the guest's own beat,
+     * set at boot to the capped peak, does not move.
+     */
     private void applyRateNow() {
         boolean saver = saverOnNow();
         saverOn = saver;
@@ -1307,8 +1366,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (best == null) return;
             Window window = ((Activity) getContext()).getWindow();
             WindowManager.LayoutParams attrs = window.getAttributes();
-            if (attrs.preferredDisplayModeId == best.getModeId()) return;
+            float rate = best.getRefreshRate();
+            if (attrs.preferredDisplayModeId == best.getModeId() && attrs.preferredRefreshRate == rate) return;
             attrs.preferredDisplayModeId = best.getModeId();
+            attrs.preferredRefreshRate = rate;
             window.setAttributes(attrs);
         });
     }
@@ -1361,6 +1422,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 // portrait until it sees an orientation transition, so re-pulse the
                 // tablet's current orientation only when the marker was actually replaced.
                 respringResync = true;
+                orientationResyncPosted = true;
             }
             if (!isReady) {
                 orientationSynced = false;
@@ -1976,15 +2038,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP: {
                 int i = e.getActionIndex();
+                // Palm rejection can cancel just this pointer while the others keep drawing.
+                boolean canceled = (e.getFlags() & MotionEvent.FLAG_CANCELED) != 0;
                 if (!mac && isStylus(e, i)) {
                     if (stylusPointerId >= 0 && e.getPointerId(i) == stylusPointerId) {
-                        sendStylusSample(timeOf(e), PanelLink.STYLUS_UP, false, false, e, i, -1);
+                        int phase = canceled ? PanelLink.STYLUS_CANCEL : PanelLink.STYLUS_UP;
+                        sendStylusSample(timeOf(e), phase, false, false, e, i, -1);
                         stylusPointerId = -1;
                     }
                 } else {
                     int f = fingerOf(e.getPointerId(i), false);
                     if (f >= 0) {
-                        send(timeOf(e), f, PanelLink.UP, e.getX(i), e.getY(i));
+                        int phase = canceled ? PanelLink.CANCEL : PanelLink.UP;
+                        send(timeOf(e), f, phase, e.getX(i), e.getY(i));
                         pointerOfFinger[f] = -1;
                     }
                 }

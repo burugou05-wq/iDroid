@@ -3,10 +3,9 @@
 package dev.idroid.panel;
 
 import java.io.DataInputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
@@ -16,8 +15,6 @@ import java.nio.ByteOrder;
  * samples (MotionSensors) go out. Reconnects for as long as it runs.
  */
 final class PanelLink {
-    /** The port a system serves the link on unless another program has it (Kernel.panelPort). */
-    static final int PORT = 27042;
     private static final int FRAME = 0x42464449;  // 'IDFB'
     static final int POWER = 0x57504449;  // 'IDPW': also the first thing a server sends
     private static final int TOUCH = 0x43544449;  // 'IDTC'
@@ -56,9 +53,8 @@ final class PanelLink {
     interface Listener {
         /** A frame: width * height RGBA pixels in `pixels` (valid until the call returns). */
         void onFrame(int width, int height, ByteBuffer pixels);
-        void onPower(boolean on);
-        /** How often iOS draws at most, a second: what this screen should refresh at. */
-        void onRefreshRate(int hz);
+        /** Power and maximum refresh rate from the same display notification. */
+        void onPower(PanelLink source, boolean on, int hz);
         void onConnection(PanelLink source, boolean connected);
         default void onCursorImage(int width, int height, ByteBuffer pixels) {}
         default void onCursorPos(int x, int y, int w, int h, int panelW, int panelH, boolean visible) {}
@@ -72,8 +68,8 @@ final class PanelLink {
     private final PanelOutbox outbox = new PanelOutbox();
     private volatile boolean running = true;
     private boolean started;
-    private int port = PORT;
-    private volatile Socket socket;
+    private File path;
+    private volatile HostSocket socket;
     private boolean firstTouch;
     private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
     private volatile boolean ringerSet;      // true once ringer() has recorded the phone's mode
@@ -84,9 +80,14 @@ final class PanelLink {
         this.context = context;
     }
 
-    synchronized void start(int port) {
-        if (!running || started || port <= 0) return;
-        this.port = port;
+    /** The socket a system serves the link on, beside the device's root (--panel-socket). */
+    static File socketPath(android.content.Context c) {
+        return new File(Kernel.home(c), "panel.sock");
+    }
+
+    synchronized void start(File path) {
+        if (!running || started || path == null) return;
+        this.path = path;
         started = true;
         sensors = new MotionSensors(context, this);
         sensors.setDisplayQuarterTurns(displayQuarterTurns);
@@ -96,8 +97,14 @@ final class PanelLink {
         writer.start();
     }
 
+    void refreshDisplayRotation() {
+        MotionSensors ms;
+        synchronized (this) { ms = sensors; }
+        if (ms != null) ms.refreshDisplayRotation();
+    }
+
     void stop() {
-        Socket s;
+        HostSocket s;
         Thread r, w;
         MotionSensors ms;
         synchronized (this) {
@@ -199,6 +206,14 @@ final class PanelLink {
         send(packet(KEY).putInt(page).putInt(usage).putInt(down ? 1 : 0).putInt(0));
     }
 
+    // One outbox entry: a reconnect or batch boundary must not split the two key records.
+    void tapReturn() {
+        ByteBuffer pair = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
+        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(1).putInt(0);
+        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(0).putInt(0);
+        send(pair);
+    }
+
     /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */
     void ringer(boolean ring) {
         if (ringerSet && ringer == ring) return;
@@ -251,9 +266,7 @@ final class PanelLink {
         byte[] header = new byte[16];
         while (running) {
             boolean notified = false;
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", port), 1000);
-                s.setTcpNoDelay(true);
+            try (HostSocket s = HostSocket.connect(path)) {
                 synchronized (this) {  // a new server has no time for the touches yet
                     if (!running) break;
                     synchronized (queueLock) {
@@ -275,8 +288,7 @@ final class PanelLink {
                     ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
                     int magic = h.getInt(), a = h.getInt(), b = h.getInt(), c = h.getInt();
                     if (magic == POWER) {
-                        if (b > 0) listener.onRefreshRate(b);
-                        listener.onPower(a != 0);
+                        listener.onPower(this, a != 0, b);
                     } else if (magic == SENSOR_RATE) {
                         sensors.rate(a, b);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {
@@ -330,7 +342,7 @@ final class PanelLink {
         byte[] batch = new byte[1024];
         while (true) {
             int len;
-            Socket s;
+            HostSocket s;
             synchronized (queueLock) {
                 while (running && (socket == null || outbox.isEmpty())) {
                     try {
