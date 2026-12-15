@@ -706,6 +706,9 @@ func jobCmd(args []string) error {
 		if err := ensureMacDNSJob(*root); err != nil {
 			return err
 		}
+		if err := ensureMacDisplayOverride(*root); err != nil {
+			return err
+		}
 		if err := preferMacLoginJPEG(*root); err != nil {
 			return err
 		}

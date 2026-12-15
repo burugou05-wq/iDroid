@@ -3373,9 +3373,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           oscal[1] = kPanelHeight;
         } else if (selector == 28 && scalar_out >= 1) {  // GetDotPitch
           oscal[0] = kPanelPpi;
-        } else if (selector == 29 && inband_out >= 8) {  // GetDisplayArea: mm, two floats
-          float mm[2] = {kPanelWidth * 25.4f / kPanelPpi, kPanelHeight * 25.4f / kPanelPpi};
-          memcpy(obytes.data(), mm, 8);
+        } else if (selector == 29 && inband_out >= 8) {  // GetDisplayArea: inches, {height, width}
+          const uint32_t ppi = kPanelPpi ? kPanelPpi : 227;
+          float area_in[2] = {static_cast<float>(kPanelHeight) / ppi,
+                              static_cast<float>(kPanelWidth) / ppi};
+          memcpy(obytes.data(), area_in, 8);
         } else if (selector == 12 && !scalars.empty()) {  // RequestPowerChange(on)
           const bool on = scalars[0] != 0;
           g_panel_on->store(on, std::memory_order_release);

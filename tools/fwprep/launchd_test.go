@@ -2220,3 +2220,95 @@ func TestLocationJob(t *testing.T) {
 		t.Fatal("the location job stayed without its daemon")
 	}
 }
+
+func TestEnsureMacDisplayOverride(t *testing.T) {
+	root := t.TempDir()
+	// Mark as macOS root for jobCmd without requiring a full launchd cache.
+	if err := os.MkdirAll(filepath.Join(root, "System/Library/CoreServices"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sysVer, err := plist.Marshal(map[string]any{"ProductName": "macOS"}, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist"), sysVer, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "System/Library/Caches/idroid"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version"), []byte(macCachePatchVersion), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ensureMacDisplayOverride(root); err != nil {
+		t.Fatalf("ensureMacDisplayOverride: %v", err)
+	}
+
+	ovrPath := filepath.Join(root, "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-a045")
+	raw, err := os.ReadFile(ovrPath)
+	if err != nil {
+		t.Fatalf("read override: %v", err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("decode override: %v", err)
+	}
+	if doc["DisplayVendorID"] != uint64(0x0610) || doc["DisplayProductID"] != uint64(0xA045) {
+		t.Fatalf("DisplayIDs = (%#v, %#v), want (0x610, 0xa045)", doc["DisplayVendorID"], doc["DisplayProductID"])
+	}
+	if doc["IOGFlags"] != uint64(4) {
+		t.Errorf("IOGFlags = %#v, want 4", doc["IOGFlags"])
+	}
+	if ppmm, ok := doc["target-default-ppmm"].(float64); !ok || ppmm != 8.58 {
+		t.Errorf("target-default-ppmm = %#v, want 8.58", doc["target-default-ppmm"])
+	}
+	scales, _ := doc["scale-resolutions"].([]any)
+	if len(scales) != 20 {
+		t.Fatalf("scale-resolutions len = %d, want 20", len(scales))
+	}
+	wantPairs := [][2]uint32{{3840, 2160}, {2560, 1440}, {1920, 1080}, {1280, 720}, {2340, 1080}}
+	for _, want := range wantPairs {
+		found := false
+		for _, item := range scales {
+			b, ok := item.([]byte)
+			if !ok || len(b) != 8 {
+				t.Fatalf("scale-resolutions entry = %T (len %d), want 8-byte []byte", item, len(b))
+			}
+			w := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+			h := uint32(b[4])<<24 | uint32(b[5])<<16 | uint32(b[6])<<8 | uint32(b[7])
+			if w == want[0] && h == want[1] {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("scale-resolutions missing %dx%d", want[0], want[1])
+		}
+	}
+
+	// Idempotent rewrite check (mtime must not change).
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(ovrPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.Stat(ovrPath)
+	if err := ensureMacDisplayOverride(root); err != nil {
+		t.Fatalf("second ensureMacDisplayOverride: %v", err)
+	}
+	after, _ := os.Stat(ovrPath)
+	if !after.ModTime().Equal(before.ModTime()) {
+		t.Error("ensureMacDisplayOverride rewrote identical file")
+	}
+
+	// jobCmd on a macOS root should also recreate it if missing.
+	if err := os.Remove(ovrPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatalf("jobCmd: %v", err)
+	}
+	if _, err := os.Stat(ovrPath); err != nil {
+		t.Errorf("jobCmd did not create override: %v", err)
+	}
+}
