@@ -563,6 +563,8 @@ var macCoreDaemons = map[string]bool{
 // leaked its continuation"). Absent here they stay in the cache without RunAtLoad/
 // KeepAlive/LaunchEvents, and launchd spawns them on demand through MachServices.
 // Telemetry (analyticsd, SubmitDiagInfo, replayd) stays cut: the pane does not wait for it.
+// The crash reporters (ReportCrash*) are cut too: one starts for every crashing guest process,
+// so a crash-looping daemon respawns it each time, and nothing waits on its reply.
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,
 	"com.apple.DumpPanicRecoveryOS":              true,
@@ -643,6 +645,12 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.coreduetd":                        true,
 	"com.apple.biomed":                           true,
 	"com.apple.ospredictiond":                    true,
+	"com.apple.ReportCrash":                      true,
+	"com.apple.ReportCrash.Root":                 true,
+	"com.apple.ReportCrash.Self":                 true,
+	"com.apple.audioanalyticsd":                  true,
+	"com.apple.dprivacyd":                        true,
+	"com.apple.tailspind":                        true,
 }
 
 // Core user-session LaunchAgents that keep RunAtLoad/KeepAlive verbatim for LoginWindow
@@ -785,7 +793,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-6\n"
+const macLaunchdPruneVersion = "mac-7\n"
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.
