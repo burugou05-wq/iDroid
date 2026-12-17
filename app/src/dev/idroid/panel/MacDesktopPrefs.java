@@ -24,6 +24,9 @@ final class MacDesktopPrefs {
     private static final String KEY_TURN_SCREEN_OFF = "turn_screen_off";
     private static final String KEY_NATURAL_SCROLL = "natural_scroll";
     private static final String KEY_HIDE_OVERLAY = "hide_overlay";
+    private static final String KEY_VIDEO_CODEC = "video_codec";
+    private static final String KEY_VIDEO_BIT_RATE = "video_bit_rate";
+    private static final String KEY_FULL_RANGE_COLOR = "full_range_color";
 
     private MacDesktopPrefs() { }
 
@@ -47,6 +50,9 @@ final class MacDesktopPrefs {
         cfg.turnScreenOff = p.getBoolean(KEY_TURN_SCREEN_OFF, true);
         cfg.naturalScroll = p.getBoolean(KEY_NATURAL_SCROLL, false);
         cfg.hideOverlay = p.getBoolean(KEY_HIDE_OVERLAY, true);
+        cfg.videoCodec = MacDesktop.VideoCodec.fromName(p.getString(KEY_VIDEO_CODEC, null), Build.VERSION.SDK_INT);
+        cfg.videoBitRate = MacDesktop.VideoBitRate.fromName(p.getString(KEY_VIDEO_BIT_RATE, null));
+        cfg.fullRangeColor = p.getBoolean(KEY_FULL_RANGE_COLOR, true);
         return cfg;
     }
 
@@ -66,6 +72,9 @@ final class MacDesktopPrefs {
                 .putBoolean(KEY_TURN_SCREEN_OFF, cfg.turnScreenOff)
                 .putBoolean(KEY_NATURAL_SCROLL, cfg.naturalScroll)
                 .putBoolean(KEY_HIDE_OVERLAY, cfg.hideOverlay)
+                .putString(KEY_VIDEO_CODEC, (cfg.videoCodec != null ? cfg.videoCodec : MacDesktop.VideoCodec.defaultCodec()).name())
+                .putString(KEY_VIDEO_BIT_RATE, (cfg.videoBitRate != null ? cfg.videoBitRate : MacDesktop.VideoBitRate.defaultBitRate()).name())
+                .putBoolean(KEY_FULL_RANGE_COLOR, cfg.fullRangeColor)
                 .apply();
     }
 

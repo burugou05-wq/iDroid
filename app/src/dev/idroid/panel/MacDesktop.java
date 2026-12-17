@@ -13,7 +13,8 @@ final class MacDesktop {
     static final int MIN_WIDTH = 640, MAX_WIDTH = 3840;
     static final int MIN_HEIGHT = 480, MAX_HEIGHT = 2560;
     static final int DEFAULT_WIDTH = 1920, DEFAULT_HEIGHT = 1080, DEFAULT_DPI = 160;
-    static final String VIDEO_BIT_RATE = "24M";
+    // MediaFormat.COLOR_RANGE_FULL (1), COLOR_STANDARD_BT709 (1), COLOR_TRANSFER_SDR_VIDEO (3).
+    static final String FULL_RANGE_COLOR_OPTIONS = "color-range=1,color-standard=1,color-transfer=3";
     static final String PACKAGE_ID = "dev.idroid.panel";
     static final String SCRCPY_RELEASES_URL = "https://github.com/Genymobile/scrcpy/releases";
 
@@ -126,6 +127,67 @@ final class MacDesktop {
         }
     }
 
+    enum VideoCodec {
+        H265("h265"),
+        H264("h264"),
+        AV1("av1");
+
+        final String flagValue;
+
+        VideoCodec(String flagValue) {
+            this.flagValue = flagValue;
+        }
+
+        boolean isSupportedOn(int sdkInt) {
+            return this != AV1 || sdkInt >= 34;
+        }
+
+        static VideoCodec[] supportedCodecsForApi(int sdkInt) {
+            List<VideoCodec> out = new ArrayList<>();
+            for (VideoCodec c : values()) if (c.isSupportedOn(sdkInt)) out.add(c);
+            return out.toArray(new VideoCodec[0]);
+        }
+
+        static VideoCodec defaultCodec() {
+            return H265;
+        }
+
+        static VideoCodec fromName(String name, int sdkInt) {
+            if (name != null) {
+                for (VideoCodec c : values()) {
+                    if (c.name().equals(name) && c.isSupportedOn(sdkInt)) return c;
+                }
+            }
+            return defaultCodec();
+        }
+    }
+
+    enum VideoBitRate {
+        M24("24M", 24),
+        M40("40M", 40),
+        M60("60M", 60),
+        M80("80M", 80);
+
+        final String flagValue;
+        final int mbps;
+
+        VideoBitRate(String flagValue, int mbps) {
+            this.flagValue = flagValue;
+            this.mbps = mbps;
+        }
+
+        static VideoBitRate defaultBitRate() {
+            return M40;
+        }
+
+        static VideoBitRate fromName(String name) {
+            if (name != null) {
+                for (VideoBitRate r : values()) if (r.name().equals(name)) return r;
+            }
+            return defaultBitRate();
+        }
+    }
+
     static final class Config {
         boolean enabled;
         boolean setupDone;
@@ -133,9 +195,12 @@ final class MacDesktop {
         boolean turnScreenOff = true;
         boolean naturalScroll;
         boolean hideOverlay = true;
+        boolean fullRangeColor = true;
         HostOs hostOs = HostOs.MACOS;
         Mode mode = Mode.VIRTUAL_UHID;
         Preset preset = Preset.AUTO;
+        VideoCodec videoCodec = VideoCodec.H265;
+        VideoBitRate videoBitRate = VideoBitRate.M40;
         int customWidth = DEFAULT_WIDTH;
         int customHeight = DEFAULT_HEIGHT;
     }
@@ -238,7 +303,18 @@ final class MacDesktop {
             sb.append(" --fullscreen");
             if (cfg.turnScreenOff) sb.append(" --turn-screen-off");
         }
-        sb.append(" --video-bit-rate=").append(VIDEO_BIT_RATE);
+        VideoCodec codec = (cfg.videoCodec != null && cfg.videoCodec.isSupportedOn(sdkInt))
+                ? cfg.videoCodec : VideoCodec.defaultCodec();
+        VideoBitRate bitRate = cfg.videoBitRate != null ? cfg.videoBitRate : VideoBitRate.defaultBitRate();
+        if (codec != VideoCodec.H264) sb.append(" --video-codec=").append(codec.flagValue);
+        sb.append(" --video-bit-rate=").append(bitRate.flagValue);
+        if (cfg.fullRangeColor) {
+            if (os == HostOs.WINDOWS) {
+                sb.append(" \"--video-codec-options=").append(FULL_RANGE_COLOR_OPTIONS).append('"');
+            } else {
+                sb.append(" --video-codec-options=").append(FULL_RANGE_COLOR_OPTIONS);
+            }
+        }
         sb.append(" --shortcut-mod=").append(os.shortcutMod());
         sb.append(" --stay-awake");
         if (!cfg.forwardAudio && Mode.supportsAudioForward(sdkInt)) sb.append(" --no-audio");
