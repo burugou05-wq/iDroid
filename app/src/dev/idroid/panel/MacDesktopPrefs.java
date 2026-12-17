@@ -106,7 +106,7 @@ final class MacDesktopPrefs {
         cfg.turnScreenOff = p.getBoolean(KEY_TURN_SCREEN_OFF, true);
         cfg.naturalScroll = p.getBoolean(KEY_NATURAL_SCROLL, false);
         cfg.hideOverlay = p.getBoolean(KEY_HIDE_OVERLAY, true);
-        cfg.videoCodec = MacDesktop.VideoCodec.fromName(p.getString(KEY_VIDEO_CODEC, null), availableVideoCodecs());
+        cfg.videoCodec = MacDesktop.VideoCodec.parseSaved(p.getString(KEY_VIDEO_CODEC, null));
         cfg.videoBitRate = MacDesktop.VideoBitRate.fromName(p.getString(KEY_VIDEO_BIT_RATE, null));
         cfg.fullRangeColor = p.getBoolean(KEY_FULL_RANGE_COLOR, true);
         return cfg;
@@ -116,7 +116,7 @@ final class MacDesktopPrefs {
         if (cfg == null) return;
         int w = MacDesktop.clampWidth(Math.max(cfg.customWidth, cfg.customHeight));
         int h = MacDesktop.clampHeight(Math.min(cfg.customWidth, cfg.customHeight));
-        prefs(c).edit()
+        SharedPreferences.Editor ed = prefs(c).edit()
                 .putBoolean(KEY_ENABLED, cfg.enabled)
                 .putBoolean(KEY_SETUP_DONE, cfg.setupDone)
                 .putString(KEY_HOST_OS, (cfg.hostOs != null ? cfg.hostOs : MacDesktop.HostOs.MACOS).name())
@@ -128,11 +128,11 @@ final class MacDesktopPrefs {
                 .putBoolean(KEY_TURN_SCREEN_OFF, cfg.turnScreenOff)
                 .putBoolean(KEY_NATURAL_SCROLL, cfg.naturalScroll)
                 .putBoolean(KEY_HIDE_OVERLAY, cfg.hideOverlay)
-                .putString(KEY_VIDEO_CODEC, (cfg.videoCodec != null
-                        ? cfg.videoCodec : MacDesktop.VideoCodec.defaultCodec(availableVideoCodecs())).name())
                 .putString(KEY_VIDEO_BIT_RATE, (cfg.videoBitRate != null ? cfg.videoBitRate : MacDesktop.VideoBitRate.defaultBitRate()).name())
-                .putBoolean(KEY_FULL_RANGE_COLOR, cfg.fullRangeColor)
-                .apply();
+                .putBoolean(KEY_FULL_RANGE_COLOR, cfg.fullRangeColor);
+        if (cfg.videoCodec != null) ed.putString(KEY_VIDEO_CODEC, cfg.videoCodec.name());
+        else ed.remove(KEY_VIDEO_CODEC);
+        ed.apply();
     }
 
     static boolean swapAltCmd(Context c) {

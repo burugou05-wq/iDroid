@@ -156,13 +156,20 @@ final class MacDesktop {
             return (available != null && available.contains(H265)) ? H265 : H264;
         }
 
-        static VideoCodec fromName(String name, Set<VideoCodec> available) {
+        static VideoCodec parseSaved(String name) {
             if (name != null) {
-                for (VideoCodec c : values()) {
-                    if (c.name().equals(name) && c.isAvailable(available)) return c;
-                }
+                for (VideoCodec c : values()) if (c.name().equals(name)) return c;
             }
-            return defaultCodec(available);
+            return null;
+        }
+
+        static VideoCodec resolve(VideoCodec saved, Set<VideoCodec> available) {
+            if (saved == null) return defaultCodec(available);
+            return saved.isAvailable(available) ? saved : H264;
+        }
+
+        static VideoCodec fromName(String name, Set<VideoCodec> available) {
+            return resolve(parseSaved(name), available);
         }
 
         static VideoCodec fromMimeType(String mime) {
@@ -212,7 +219,7 @@ final class MacDesktop {
         HostOs hostOs = HostOs.MACOS;
         Mode mode = Mode.VIRTUAL_UHID;
         Preset preset = Preset.AUTO;
-        VideoCodec videoCodec = VideoCodec.H264;
+        VideoCodec videoCodec;
         VideoBitRate videoBitRate = VideoBitRate.M40;
         int customWidth = DEFAULT_WIDTH;
         int customHeight = DEFAULT_HEIGHT;
@@ -321,8 +328,7 @@ final class MacDesktop {
             sb.append(" --fullscreen");
             if (cfg.turnScreenOff) sb.append(" --turn-screen-off");
         }
-        VideoCodec codec = (cfg.videoCodec != null && cfg.videoCodec.isAvailable(availableCodecs))
-                ? cfg.videoCodec : VideoCodec.defaultCodec(availableCodecs);
+        VideoCodec codec = VideoCodec.resolve(cfg.videoCodec, availableCodecs);
         VideoBitRate bitRate = cfg.videoBitRate != null ? cfg.videoBitRate : VideoBitRate.defaultBitRate();
         if (codec != VideoCodec.H264) sb.append(" --video-codec=").append(codec.flagValue);
         sb.append(" --video-bit-rate=").append(bitRate.flagValue);

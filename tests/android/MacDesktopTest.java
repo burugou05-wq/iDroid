@@ -44,7 +44,7 @@ public final class MacDesktopTest {
         // Default preset is AUTO and desktop input gating respects enabled flag
         MacDesktop.Config cfg = new MacDesktop.Config();
         check(cfg.preset == MacDesktop.Preset.AUTO, "default preset AUTO");
-        check(cfg.videoCodec == MacDesktop.VideoCodec.H264, "conservative default video codec H264");
+        check(cfg.videoCodec == null, "unset video codec follows device capability default");
         check(cfg.videoBitRate == MacDesktop.VideoBitRate.M40, "default video bitrate 40M");
         check(cfg.fullRangeColor, "default full-range BT.709 color enabled");
         check(!cfg.enabled, "disabled by default");
@@ -124,13 +124,32 @@ public final class MacDesktopTest {
         check(MacDesktop.VideoCodec.fromName("H265", avcOnly) == MacDesktop.VideoCodec.H264, "AVC-only H265 fallback");
         check(MacDesktop.VideoCodec.fromName("AV1", avcOnly) == MacDesktop.VideoCodec.H264, "AVC-only AV1 fallback");
 
+        // Saved-preference parsing and absent vs unavailable resolution
+        check(MacDesktop.VideoCodec.parseSaved("H265") == MacDesktop.VideoCodec.H265, "parseSaved H265");
+        check(MacDesktop.VideoCodec.parseSaved("H264") == MacDesktop.VideoCodec.H264, "parseSaved H264");
+        check(MacDesktop.VideoCodec.parseSaved("AV1") == MacDesktop.VideoCodec.AV1, "parseSaved AV1");
+        check(MacDesktop.VideoCodec.parseSaved(null) == null, "parseSaved null");
+        check(MacDesktop.VideoCodec.parseSaved("UNKNOWN") == null, "parseSaved unknown");
+
+        check(MacDesktop.VideoCodec.resolve(null, hevcCapable) == MacDesktop.VideoCodec.H265, "absent -> H265 on HEVC");
+        check(MacDesktop.VideoCodec.resolve(null, avcOnly) == MacDesktop.VideoCodec.H264, "absent -> H264 on AVC-only");
+        check(MacDesktop.VideoCodec.resolve(MacDesktop.VideoCodec.AV1, hevcCapable) == MacDesktop.VideoCodec.H264,
+                "unavailable saved AV1 -> H264 (not HEVC)");
+        check(MacDesktop.VideoCodec.resolve(MacDesktop.VideoCodec.H265, avcOnly) == MacDesktop.VideoCodec.H264,
+                "unavailable saved H265 -> H264");
+        check(MacDesktop.VideoCodec.resolve(MacDesktop.VideoCodec.H265, av1NoHevc) == MacDesktop.VideoCodec.H264,
+                "unavailable saved H265 on AV1+AVC -> H264");
+        check(MacDesktop.VideoCodec.resolve(MacDesktop.VideoCodec.AV1, allCodecs) == MacDesktop.VideoCodec.AV1,
+                "available saved AV1 preserved");
+
         // HEVC + AVC capable device
         check(MacDesktop.VideoCodec.defaultCodec(hevcCapable) == MacDesktop.VideoCodec.H265, "HEVC default H265");
         checkEq(MacDesktop.VideoCodec.supportedCodecs(hevcCapable).length, 2, "HEVC+AVC supported count");
         check(MacDesktop.VideoCodec.supportedCodecs(hevcCapable)[0] == MacDesktop.VideoCodec.H265, "HEVC first");
         check(MacDesktop.VideoCodec.supportedCodecs(hevcCapable)[1] == MacDesktop.VideoCodec.H264, "H264 second");
         check(MacDesktop.VideoCodec.fromName(null, hevcCapable) == MacDesktop.VideoCodec.H265, "HEVC null -> H265");
-        check(MacDesktop.VideoCodec.fromName("AV1", hevcCapable) == MacDesktop.VideoCodec.H265, "HEVC-only AV1 -> H265");
+        check(MacDesktop.VideoCodec.fromName("AV1", hevcCapable) == MacDesktop.VideoCodec.H264,
+                "unavailable AV1 -> H264 on HEVC+AVC");
         check(MacDesktop.VideoCodec.fromName("H264", hevcCapable) == MacDesktop.VideoCodec.H264, "explicit H264 kept");
         check(MacDesktop.VideoCodec.fromName("UNKNOWN", hevcCapable) == MacDesktop.VideoCodec.H265, "unknown -> H265");
 
@@ -218,7 +237,7 @@ public final class MacDesktopTest {
                 "scrcpy --new-display=1920x1080/160 --start-app=dev.idroid.panel --no-vd-system-decorations --fullscreen --keyboard=uhid --mouse=uhid --video-bit-rate=24M --shortcut-mod=ralt --stay-awake",
                 "H264 24M without color options");
 
-        // AV1 when hardware encoder available vs fallback to H265 when unavailable
+        // AV1 when hardware encoder available vs fallback to H264 when unavailable
         cfg.videoCodec = MacDesktop.VideoCodec.AV1;
         cfg.videoBitRate = MacDesktop.VideoBitRate.M60;
         cfg.fullRangeColor = true;
@@ -226,8 +245,8 @@ public final class MacDesktopTest {
                 "scrcpy --new-display=1920x1080/160 --start-app=dev.idroid.panel --no-vd-system-decorations --fullscreen --keyboard=uhid --mouse=uhid --video-codec=av1 --video-bit-rate=60M --video-codec-options=color-range=1,color-standard=1,color-transfer=3 --shortcut-mod=ralt --stay-awake",
                 "AV1 60M when AV1 available");
         checkEq(MacDesktop.buildCommand(cfg, 1080, 2400, 420, 34, hevcCapable),
-                "scrcpy --new-display=1920x1080/160 --start-app=dev.idroid.panel --no-vd-system-decorations --fullscreen --keyboard=uhid --mouse=uhid --video-codec=h265 --video-bit-rate=60M --video-codec-options=color-range=1,color-standard=1,color-transfer=3 --shortcut-mod=ralt --stay-awake",
-                "AV1 falls back to H265 without AV1 hardware encoder");
+                "scrcpy --new-display=1920x1080/160 --start-app=dev.idroid.panel --no-vd-system-decorations --fullscreen --keyboard=uhid --mouse=uhid --video-bit-rate=60M --video-codec-options=color-range=1,color-standard=1,color-transfer=3 --shortcut-mod=ralt --stay-awake",
+                "saved AV1 falls back to H264 when AV1 unavailable");
 
         cfg.videoCodec = MacDesktop.VideoCodec.H265;
         cfg.videoBitRate = MacDesktop.VideoBitRate.M80;
