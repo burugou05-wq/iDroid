@@ -68,11 +68,11 @@
 
     <string name="mac_desktop_video_codec">Video codec</string>
     <string name="mac_desktop_video_codec_h265">H.265 (HEVC)</string>
-    <string name="mac_desktop_video_codec_h265_desc">Sharper gradients and better color fidelity at the same bitrate (recommended)</string>
+    <string name="mac_desktop_video_codec_h265_desc">Higher compression efficiency for sharper text and gradients (recommended when supported)</string>
     <string name="mac_desktop_video_codec_h264">H.264 (AVC)</string>
     <string name="mac_desktop_video_codec_h264_desc">Broadest encoder compatibility for older devices</string>
     <string name="mac_desktop_video_codec_av1">AV1</string>
-    <string name="mac_desktop_video_codec_av1_desc">Highest compression efficiency on Android 14+ with AV1 hardware encoding</string>
+    <string name="mac_desktop_video_codec_av1_desc">Highest compression efficiency on devices with a hardware AV1 encoder</string>
 
     <string name="mac_desktop_video_bitrate">Video bit rate</string>
     <string name="mac_desktop_video_bitrate_24">24 Mbps</string>

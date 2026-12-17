@@ -1115,6 +1115,7 @@ public final class SettingsActivity extends Activity {
     private void macDesktop() {
         title.setText(R.string.mac_desktop_title);
         MacDesktop.Config cfg = MacDesktopPrefs.load(this);
+        java.util.Set<MacDesktop.VideoCodec> availableCodecs = MacDesktopPrefs.availableVideoCodecs();
         int[] dm = currentTargetDisplayMetrics();
         Display ext = MacExternalDisplay.pickDisplay(this);
         lastMacDisplayDesc = describeDisplay(ext);
@@ -1218,7 +1219,7 @@ public final class SettingsActivity extends Activity {
         launchCard.addView(launchBody);
 
         if (cfg.mode.usesScrcpy()) {
-            String cmd = MacDesktop.buildCommand(cfg, dm[0], dm[1], dm[2], Build.VERSION.SDK_INT);
+            String cmd = MacDesktop.buildCommand(cfg, dm[0], dm[1], dm[2], Build.VERSION.SDK_INT, availableCodecs);
             codeBlockWithOs(launchBody, getString(R.string.mac_desktop_launch_cmd_label),
                     cfg.hostOs, cmd, cfg);
             TextView tip = ui.label(launchBody,
@@ -1255,7 +1256,8 @@ public final class SettingsActivity extends Activity {
                 modeLabel(cfg.mode), v -> chooseDesktopMode(cfg));
         if (cfg.mode.usesScrcpy()) {
             row(opts, getString(R.string.mac_desktop_video_codec),
-                    videoCodecLabel(cfg.videoCodec), v -> chooseDesktopVideoCodec(cfg));
+                    videoCodecLabel(cfg.videoCodec, availableCodecs),
+                    v -> chooseDesktopVideoCodec(cfg, availableCodecs));
             row(opts, getString(R.string.mac_desktop_video_bitrate),
                     videoBitRateLabel(cfg.videoBitRate), v -> chooseDesktopVideoBitRate(cfg));
             ui.switchRow(opts, getString(R.string.mac_desktop_full_range_color),
@@ -1461,8 +1463,9 @@ public final class SettingsActivity extends Activity {
         }
     }
 
-    private String videoCodecLabel(MacDesktop.VideoCodec codec) {
-        MacDesktop.VideoCodec c = codec != null ? codec : MacDesktop.VideoCodec.defaultCodec();
+    private String videoCodecLabel(MacDesktop.VideoCodec codec, java.util.Set<MacDesktop.VideoCodec> availableCodecs) {
+        MacDesktop.VideoCodec c = (codec != null && codec.isAvailable(availableCodecs))
+                ? codec : MacDesktop.VideoCodec.defaultCodec(availableCodecs);
         switch (c) {
             case H265: return getString(R.string.mac_desktop_video_codec_h265);
             case H264: return getString(R.string.mac_desktop_video_codec_h264);
@@ -1471,8 +1474,9 @@ public final class SettingsActivity extends Activity {
         }
     }
 
-    private String videoCodecDetail(MacDesktop.VideoCodec codec) {
-        MacDesktop.VideoCodec c = codec != null ? codec : MacDesktop.VideoCodec.defaultCodec();
+    private String videoCodecDetail(MacDesktop.VideoCodec codec, java.util.Set<MacDesktop.VideoCodec> availableCodecs) {
+        MacDesktop.VideoCodec c = (codec != null && codec.isAvailable(availableCodecs))
+                ? codec : MacDesktop.VideoCodec.defaultCodec(availableCodecs);
         switch (c) {
             case H265: return getString(R.string.mac_desktop_video_codec_h265_desc);
             case H264: return getString(R.string.mac_desktop_video_codec_h264_desc);
@@ -1599,13 +1603,14 @@ public final class SettingsActivity extends Activity {
         });
     }
 
-    private void chooseDesktopVideoCodec(MacDesktop.Config cfg) {
-        MacDesktop.VideoCodec[] codecs = MacDesktop.VideoCodec.supportedCodecsForApi(Build.VERSION.SDK_INT);
+    private void chooseDesktopVideoCodec(MacDesktop.Config cfg, java.util.Set<MacDesktop.VideoCodec> availableCodecs) {
+        MacDesktop.VideoCodec[] codecs = MacDesktop.VideoCodec.supportedCodecs(availableCodecs);
         String[] labels = new String[codecs.length];
         int checked = 0;
         for (int i = 0; i < codecs.length; i++) {
             if (codecs[i] == cfg.videoCodec) checked = i;
-            labels[i] = videoCodecLabel(codecs[i]) + " — " + videoCodecDetail(codecs[i]);
+            labels[i] = videoCodecLabel(codecs[i], availableCodecs) + " — "
+                    + videoCodecDetail(codecs[i], availableCodecs);
         }
         ui.choose(getString(R.string.mac_desktop_video_codec), labels, checked, which -> {
             cfg.videoCodec = codecs[which];

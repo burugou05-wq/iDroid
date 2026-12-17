@@ -4,8 +4,15 @@ package dev.idroid.panel;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
 import android.os.Build;
 import android.provider.Settings;
+
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.Locale;
+import java.util.Set;
 
 /**
  * Android SharedPreferences wrapper for "Desktop on a computer" configuration and
@@ -28,7 +35,56 @@ final class MacDesktopPrefs {
     private static final String KEY_VIDEO_BIT_RATE = "video_bit_rate";
     private static final String KEY_FULL_RANGE_COLOR = "full_range_color";
 
+    private static volatile Set<MacDesktop.VideoCodec> cachedCodecs;
+
     private MacDesktopPrefs() { }
+
+    /**
+     * Queries MediaCodecList once per process for hardware encoders supporting surface input
+     * (used by scrcpy virtual display / screen capture). Always retains H.264 as fallback.
+     */
+    static Set<MacDesktop.VideoCodec> availableVideoCodecs() {
+        Set<MacDesktop.VideoCodec> cached = cachedCodecs;
+        if (cached != null) return cached;
+        EnumSet<MacDesktop.VideoCodec> found = EnumSet.of(MacDesktop.VideoCodec.H264);
+        try {
+            MediaCodecInfo[] infos = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
+            for (MediaCodecInfo info : infos) {
+                if (!info.isEncoder() || !isHardwareEncoder(info)) continue;
+                for (String type : info.getSupportedTypes()) {
+                    MacDesktop.VideoCodec codec = MacDesktop.VideoCodec.fromMimeType(type);
+                    if (codec == null || found.contains(codec)) continue;
+                    try {
+                        MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(type);
+                        if (caps != null && supportsSurfaceInput(caps)) {
+                            found.add(codec);
+                        }
+                    } catch (IllegalArgumentException ignored) {
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        Set<MacDesktop.VideoCodec> result = Collections.unmodifiableSet(found);
+        cachedCodecs = result;
+        return result;
+    }
+
+    private static boolean isHardwareEncoder(MediaCodecInfo info) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            return !info.isAlias() && info.isHardwareAccelerated() && !info.isSoftwareOnly();
+        }
+        String name = info.getName().toLowerCase(Locale.ROOT);
+        return !name.startsWith("omx.google.") && !name.startsWith("c2.android.");
+    }
+
+    private static boolean supportsSurfaceInput(MediaCodecInfo.CodecCapabilities caps) {
+        if (caps.colorFormats == null) return false;
+        for (int fmt : caps.colorFormats) {
+            if (fmt == MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface) return true;
+        }
+        return false;
+    }
 
     private static SharedPreferences prefs(Context c) {
         return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -50,7 +106,7 @@ final class MacDesktopPrefs {
         cfg.turnScreenOff = p.getBoolean(KEY_TURN_SCREEN_OFF, true);
         cfg.naturalScroll = p.getBoolean(KEY_NATURAL_SCROLL, false);
         cfg.hideOverlay = p.getBoolean(KEY_HIDE_OVERLAY, true);
-        cfg.videoCodec = MacDesktop.VideoCodec.fromName(p.getString(KEY_VIDEO_CODEC, null), Build.VERSION.SDK_INT);
+        cfg.videoCodec = MacDesktop.VideoCodec.fromName(p.getString(KEY_VIDEO_CODEC, null), availableVideoCodecs());
         cfg.videoBitRate = MacDesktop.VideoBitRate.fromName(p.getString(KEY_VIDEO_BIT_RATE, null));
         cfg.fullRangeColor = p.getBoolean(KEY_FULL_RANGE_COLOR, true);
         return cfg;
@@ -72,7 +128,8 @@ final class MacDesktopPrefs {
                 .putBoolean(KEY_TURN_SCREEN_OFF, cfg.turnScreenOff)
                 .putBoolean(KEY_NATURAL_SCROLL, cfg.naturalScroll)
                 .putBoolean(KEY_HIDE_OVERLAY, cfg.hideOverlay)
-                .putString(KEY_VIDEO_CODEC, (cfg.videoCodec != null ? cfg.videoCodec : MacDesktop.VideoCodec.defaultCodec()).name())
+                .putString(KEY_VIDEO_CODEC, (cfg.videoCodec != null
+                        ? cfg.videoCodec : MacDesktop.VideoCodec.defaultCodec(availableVideoCodecs())).name())
                 .putString(KEY_VIDEO_BIT_RATE, (cfg.videoBitRate != null ? cfg.videoBitRate : MacDesktop.VideoBitRate.defaultBitRate()).name())
                 .putBoolean(KEY_FULL_RANGE_COLOR, cfg.fullRangeColor)
                 .apply();

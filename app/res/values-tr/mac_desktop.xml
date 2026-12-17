@@ -68,11 +68,11 @@
 
     <string name="mac_desktop_video_codec">Video kodeği</string>
     <string name="mac_desktop_video_codec_h265">H.265 (HEVC)</string>
-    <string name="mac_desktop_video_codec_h265_desc">Aynı bit hızında daha keskin geçişler ve daha iyi renk doğruluğu (önerilen)</string>
+    <string name="mac_desktop_video_codec_h265_desc">Daha yüksek sıkıştırma verimliliğiyle daha keskin metin ve geçişler (desteklendiğinde önerilir)</string>
     <string name="mac_desktop_video_codec_h264">H.264 (AVC)</string>
     <string name="mac_desktop_video_codec_h264_desc">Eski cihazlar için en geniş kodlayıcı uyumluluğu</string>
     <string name="mac_desktop_video_codec_av1">AV1</string>
-    <string name="mac_desktop_video_codec_av1_desc">AV1 donanım kodlamalı Android 14+ cihazlarda en yüksek sıkıştırma verimliliği</string>
+    <string name="mac_desktop_video_codec_av1_desc">Donanım AV1 kodlayıcılı cihazlarda en yüksek sıkıştırma verimliliği</string>
 
     <string name="mac_desktop_video_bitrate">Video bit hızı</string>
     <string name="mac_desktop_video_bitrate_24">24 Mbps</string>

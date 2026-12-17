@@ -3,7 +3,9 @@
 package dev.idroid.panel;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Pure configuration, geometry resolution, and scrcpy command builder for macOS "Desktop on a
@@ -128,37 +130,48 @@ final class MacDesktop {
     }
 
     enum VideoCodec {
-        H265("h265"),
-        H264("h264"),
-        AV1("av1");
+        H265("h265", "video/hevc"),
+        H264("h264", "video/avc"),
+        AV1("av1", "video/av01");
 
         final String flagValue;
+        final String mimeType;
 
-        VideoCodec(String flagValue) {
+        VideoCodec(String flagValue, String mimeType) {
             this.flagValue = flagValue;
+            this.mimeType = mimeType;
         }
 
-        boolean isSupportedOn(int sdkInt) {
-            return this != AV1 || sdkInt >= 34;
+        boolean isAvailable(Set<VideoCodec> available) {
+            return this == H264 || (available != null && available.contains(this));
         }
 
-        static VideoCodec[] supportedCodecsForApi(int sdkInt) {
+        static VideoCodec[] supportedCodecs(Set<VideoCodec> available) {
             List<VideoCodec> out = new ArrayList<>();
-            for (VideoCodec c : values()) if (c.isSupportedOn(sdkInt)) out.add(c);
+            for (VideoCodec c : values()) if (c.isAvailable(available)) out.add(c);
             return out.toArray(new VideoCodec[0]);
         }
 
-        static VideoCodec defaultCodec() {
-            return H265;
+        static VideoCodec defaultCodec(Set<VideoCodec> available) {
+            return (available != null && available.contains(H265)) ? H265 : H264;
         }
 
-        static VideoCodec fromName(String name, int sdkInt) {
+        static VideoCodec fromName(String name, Set<VideoCodec> available) {
             if (name != null) {
                 for (VideoCodec c : values()) {
-                    if (c.name().equals(name) && c.isSupportedOn(sdkInt)) return c;
+                    if (c.name().equals(name) && c.isAvailable(available)) return c;
                 }
             }
-            return defaultCodec();
+            return defaultCodec(available);
+        }
+
+        static VideoCodec fromMimeType(String mime) {
+            if (mime != null) {
+                for (VideoCodec c : values()) {
+                    if (c.mimeType.equalsIgnoreCase(mime)) return c;
+                }
+            }
+            return null;
         }
     }
 
@@ -199,7 +212,7 @@ final class MacDesktop {
         HostOs hostOs = HostOs.MACOS;
         Mode mode = Mode.VIRTUAL_UHID;
         Preset preset = Preset.AUTO;
-        VideoCodec videoCodec = VideoCodec.H265;
+        VideoCodec videoCodec = VideoCodec.H264;
         VideoBitRate videoBitRate = VideoBitRate.M40;
         int customWidth = DEFAULT_WIDTH;
         int customHeight = DEFAULT_HEIGHT;
@@ -275,11 +288,16 @@ final class MacDesktop {
     }
 
     static String buildCommand(Config cfg, int displayW, int displayH, int displayDpi) {
-        return buildCommand(cfg, displayW, displayH, displayDpi, 35);
+        return buildCommand(cfg, displayW, displayH, displayDpi, 35, Collections.singleton(VideoCodec.H264));
     }
 
-    /** Builds the one-line scrcpy command for the selected host OS, mode, geometry, and API level. */
     static String buildCommand(Config cfg, int displayW, int displayH, int displayDpi, int sdkInt) {
+        return buildCommand(cfg, displayW, displayH, displayDpi, sdkInt, Collections.singleton(VideoCodec.H264));
+    }
+
+    /** Builds the one-line scrcpy command for the selected host OS, mode, geometry, API level, and encoders. */
+    static String buildCommand(Config cfg, int displayW, int displayH, int displayDpi, int sdkInt,
+                               Set<VideoCodec> availableCodecs) {
         if (cfg == null || cfg.mode == null || !cfg.mode.usesScrcpy()) return "";
         HostOs os = cfg.hostOs != null ? cfg.hostOs : HostOs.MACOS;
         int[] g = resolveGeometry(cfg, displayW, displayH, displayDpi);
@@ -303,8 +321,8 @@ final class MacDesktop {
             sb.append(" --fullscreen");
             if (cfg.turnScreenOff) sb.append(" --turn-screen-off");
         }
-        VideoCodec codec = (cfg.videoCodec != null && cfg.videoCodec.isSupportedOn(sdkInt))
-                ? cfg.videoCodec : VideoCodec.defaultCodec();
+        VideoCodec codec = (cfg.videoCodec != null && cfg.videoCodec.isAvailable(availableCodecs))
+                ? cfg.videoCodec : VideoCodec.defaultCodec(availableCodecs);
         VideoBitRate bitRate = cfg.videoBitRate != null ? cfg.videoBitRate : VideoBitRate.defaultBitRate();
         if (codec != VideoCodec.H264) sb.append(" --video-codec=").append(codec.flagValue);
         sb.append(" --video-bit-rate=").append(bitRate.flagValue);

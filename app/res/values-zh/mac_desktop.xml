@@ -68,11 +68,11 @@
 
     <string name="mac_desktop_video_codec">视频编码</string>
     <string name="mac_desktop_video_codec_h265">H.265 (HEVC)</string>
-    <string name="mac_desktop_video_codec_h265_desc">相同码率下渐变更细腻、色彩还原更佳（推荐）</string>
+    <string name="mac_desktop_video_codec_h265_desc">压缩效率更高，文字和渐变更清晰（支持时推荐）</string>
     <string name="mac_desktop_video_codec_h264">H.264 (AVC)</string>
     <string name="mac_desktop_video_codec_h264_desc">兼容旧款设备编码器</string>
     <string name="mac_desktop_video_codec_av1">AV1</string>
-    <string name="mac_desktop_video_codec_av1_desc">在支持 AV1 硬件编码的 Android 14+ 设备上压缩效率最高</string>
+    <string name="mac_desktop_video_codec_av1_desc">在支持硬件 AV1 编码器的设备上压缩效率最高</string>
 
     <string name="mac_desktop_video_bitrate">视频码率</string>
     <string name="mac_desktop_video_bitrate_24">24 Mbps</string>
