@@ -6,6 +6,7 @@
 // plus short-buffer, unknown-flavor, retired-thread, and invalid-kobject error handling.
 //   scripts/test-host.sh
 #include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -138,6 +139,17 @@ int port_destroy(int task, uint32_t name, int32_t expected_pid) {
 int port_get_refs(int, uint32_t, uint32_t, uint32_t*) { return 4; }
 int port_get_context(uint32_t, uint64_t*) { return 4; }
 int port_set_context(uint32_t, uint64_t) { return 0; }
+static int set_attr_calls = 0;
+static uint32_t set_attr_name = 0, set_attr_cnt = 0;
+static int32_t set_attr_flavor = 0, set_attr_val = 0, set_attr_rc = 0;
+int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint32_t count) {
+  ++set_attr_calls;
+  set_attr_name = name;
+  set_attr_flavor = flavor;
+  set_attr_cnt = count;
+  set_attr_val = (info && count > 0) ? info[0] : -1;
+  return set_attr_rc;
+}
 static int extract_calls = 0;
 static int extract_task = -1;
 static int32_t extract_pid = -1;
@@ -236,7 +248,23 @@ bool mac() { return false; }
 }  // namespace identity
 
 namespace iokit {
-bool serve(mig::Kobj, const mig::Request&, mig::ReplySpec&) { return false; }
+static int direct_count;
+// Exercise the real MIG writer with both the legacy and the direct IOKit path.
+bool serve(mig::Kobj, const mig::Request& rq, mig::ReplySpec& out) {
+  if (rq.id != 2865 && rq.id != 2866) return false;
+  const uint8_t bytes[] = {9, 0, 1};
+  const uint64_t scalar = 0x1122334455667788ull;
+  if (rq.remote == 1) {
+    out.inband(bytes, sizeof bytes);
+    out.u32(1);
+    out.u64(scalar);
+    out.u64(0);
+  } else {
+    out.method_output(bytes, sizeof bytes, &scalar, 1, 0);
+    if (out.method.written) ++direct_count;
+  }
+  return true;
+}
 }  // namespace iokit
 
 namespace kevent {
@@ -358,6 +386,32 @@ static void* peer_main(void* arg) {
   return nullptr;
 }
 
+static void check_method_replies() {
+  for (uint32_t id : {2865u, 2866u}) {
+    for (unsigned cap = 0; cap <= 80; ++cap) {
+      uint8_t reply[2][80];
+      memset(reply, 0xa5, sizeof reply);
+      uint32_t sizes[2]{};
+      iokit::direct_count = 0;
+      for (int i = 0; i < 2; ++i) {
+        mig::Request rq{};
+        rq.id = id;
+        rq.local = 0x2003;
+        rq.remote = i + 1;
+        trap::Ctx ctx{};
+        uint64_t notifier = 0;
+        mig::serve(ctx, mig::Kobj::kIoConnect, rq, reply[i], cap, &sizes[i], &notifier);
+      }
+      if (sizes[0] != 64 || sizes[1] != sizes[0] || memcmp(reply[0], reply[1], 80) ||
+          iokit::direct_count != (cap >= 64)) {
+        check(false, "IOConnect reply and trailer");
+        return;
+      }
+    }
+  }
+  check(true, "IOConnect reply and trailer");
+}
+
 // Both os_proc_available_memory and TASK_VM_INFO use the same RSS budget.
 // A missing MemAvailable must not publish zero or skip the host cap.
 static void check_budget(long available, int expected_level, bool capped) {
@@ -381,6 +435,7 @@ static void check_budget(long available, int expected_level, bool capped) {
 }
 
 int main() {
+  check_method_replies();
   constexpr uint32_t kSelfPort = 0x5003;
   constexpr uint64_t kSelfTsd = 0x16f012340ull;
   prctl(PR_SET_NAME, "twoyi-test", 0, 0, 0);
@@ -739,7 +794,60 @@ int main() {
           "mach_port_destroy rejects task_info port via MIG kobject filter");
   }
 
-  // 4b2. *_get/set/swap_exception_ports MIG wire encoding & target validation.
+  // 4b2. mach_port_set_attributes (MIG 3218) wire validation, task filter, and argument forwarding.
+  {
+    auto call_set_attr = [](mig::Kobj kind, uint64_t kdata, uint32_t bits, uint32_t name, int32_t flavor,
+                            uint32_t cnt, int32_t val, uint32_t body_bytes, uint32_t* rsize, uint32_t* rid,
+                            int32_t* ret) {
+      uint8_t body[64] = {0, 0, 0, 0, 1, 0, 0, 0};  // NDR
+      memcpy(body + 8, &name, 4);
+      memcpy(body + 12, &flavor, 4);
+      memcpy(body + 16, &cnt, 4);
+      memcpy(body + 20, &val, 4);
+      mig::Request rq{};
+      rq.bits = bits;
+      rq.size = 24 + body_bytes;
+      rq.remote = 0x103;
+      rq.local = 0x2003;
+      rq.id = 3218;  // MIG_mach_port_set_attributes
+      rq.body = body;
+      rq.kobj_data = kdata;
+      if (!mig::parse(rq)) return false;
+      uint8_t reply[256] = {};
+      uint64_t notifier = 0;
+      trap::Ctx ctx{};
+      mig::serve(ctx, kind, rq, reply, sizeof reply, rsize, &notifier);
+      if (*rsize < 36) return false;
+      memcpy(rid, reply + 20, 4);
+      memcpy(ret, reply + 32, 4);
+      return true;
+    };
+    uint32_t rsize = 0, rid = 0;
+    int32_t ret = -1;
+    ipc::set_attr_calls = 0;
+    ipc::set_attr_rc = 0;
+    check(call_set_attr(mig::Kobj::kTask, 0, 0, 0x1903, 1, 1, 7, 24, &rsize, &rid, &ret) &&
+              rsize == 36 && rid == 3318 && ret == 0 && ipc::set_attr_calls == 1 &&
+              ipc::set_attr_name == 0x1903 && ipc::set_attr_flavor == 1 && ipc::set_attr_cnt == 1 &&
+              ipc::set_attr_val == 7,
+          "mach_port_set_attributes forwards name, flavor, count, and info");
+    ipc::set_attr_rc = 18;  // KERN_INVALID_VALUE
+    check(call_set_attr(mig::Kobj::kTask, 0, 0, 0x1903, 1, 1, 9999, 24, &rsize, &rid, &ret) &&
+              ret == 18 && ipc::set_attr_calls == 2,
+          "mach_port_set_attributes propagates KERN_INVALID_VALUE");
+    int before = ipc::set_attr_calls;
+    check(call_set_attr(mig::Kobj::kTask, 0, 0, 0x1903, 1, 1, 1, 20, &rsize, &rid, &ret) &&
+              ret == -304 && ipc::set_attr_calls == before,
+          "mach_port_set_attributes rejects truncated payload with MIG_BAD_ARGUMENTS");
+    check(call_set_attr(mig::Kobj::kTask, 2, 0, 0x1903, 1, 1, 1, 24, &rsize, &rid, &ret) &&
+              ret == 4 && ipc::set_attr_calls == before,
+          "mach_port_set_attributes rejects remote task with KERN_INVALID_ARGUMENT");
+    check(call_set_attr(mig::Kobj::kHost, 0, 0, 0x1903, 1, 1, 1, 24, &rsize, &rid, &ret) &&
+              ret == 16 && ipc::set_attr_calls == before,
+          "mach_port_set_attributes rejects non-task kobject with KERN_INVALID_TASK");
+  }
+
+  // 4b3. *_get/set/swap_exception_ports MIG wire encoding & target validation.
   {
     auto call_exc_get = [](mig::Kobj kind, uint64_t kdata, int32_t kpid, uint32_t remote, uint32_t id,
                            uint32_t mask, uint32_t bits, uint32_t body_bytes, uint8_t* reply,
