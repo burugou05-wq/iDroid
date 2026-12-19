@@ -195,6 +195,7 @@ struct Proc {
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
   uint64_t start_abstime;         // mach_absolute_time when this process started
   int32_t task_role;              // task_role_t, TASK_UNSPECIFIED (0) until set
+  TaskSuppressionPolicy task_suppression;  // TASK_SUPPRESSION_POLICY (macOS)
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
   struct rusage children_ru;      // RUSAGE_CHILDREN: the guest children its wait4 collected (kept
@@ -3875,6 +3876,22 @@ bool set_task_role_of_pid(int32_t pid, int32_t role) {
   Proc* p = by_pid(pid);
   if (!p || p->exited) return false;
   p->task_role = role;
+  return true;
+}
+
+bool task_suppression_of_pid(int32_t pid, TaskSuppressionPolicy* out) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return false;
+  *out = p->task_suppression;
+  return true;
+}
+
+bool set_task_suppression_of_pid(int32_t pid, const TaskSuppressionPolicy& policy) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return false;
+  p->task_suppression = policy;
   return true;
 }
 
