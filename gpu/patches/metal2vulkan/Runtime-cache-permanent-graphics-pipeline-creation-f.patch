@@ -17,17 +17,20 @@ Cache non-transient Error::Vulkan results in Main (returning them from
 draws, waiters, and make_ahead) while leaving transient errors
 (ERROR_OUT_OF_HOST_MEMORY, ERROR_OUT_OF_DEVICE_MEMORY,
 ERROR_DEVICE_LOST) and non-Vulkan errors uncached so they are still
-retried.
+retried. In make_formed and make_twinned, keep a companion cell's
+permanent refusal scoped to that cell via combine_companion so a working
+requested variant is neither discarded nor poisoned, while finish()
+still reports a companion refusal.
 
 Upstream-Status: Pending
 Signed-off-by: burugou05-wq <268155208+burugou05-wq@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/src/render.rs     | 97 +++++++++++++------
- .../src/tests/main_cells.rs                   | 76 ++++++++++++++-
- 2 files changed, 141 insertions(+), 32 deletions(-)
+ crates/metal2vulkan-runtime/src/render.rs     | 161 +++++++++++++-----
+ .../src/tests/main_cells.rs                   | 161 +++++++++++++++++-
+ 2 files changed, 270 insertions(+), 52 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index f120d0e4a39d11c88422627b84d2cfed12dcf30d..41d8c1b20ad92e41941f2dd5a3b3ff80dcae26f4 100644
+index f120d0e4a39d11c88422627b84d2cfed12dcf30d..a7b9566a927b33db30349019c9f64401bd3a7b1d 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -996,13 +996,13 @@ impl Bare {
@@ -49,7 +52,7 @@ index f120d0e4a39d11c88422627b84d2cfed12dcf30d..41d8c1b20ad92e41941f2dd5a3b3ff80
      /// Whether a thread is making it.
      making: Mutex<bool>,
      /// Signalled when a make ends, made or failed: a draw waiting for it looks again.
-@@ -1105,24 +1105,54 @@ impl Drop for Making<'_> {
+@@ -1105,24 +1105,76 @@ impl Drop for Making<'_> {
      }
  }
  
@@ -69,6 +72,28 @@ index f120d0e4a39d11c88422627b84d2cfed12dcf30d..41d8c1b20ad92e41941f2dd5a3b3ff80
 +            Some((call, result))
 +        }
 +        _ => None,
++    }
++}
++
++/// Resolves a requested pipeline make against a companion cell's `make_ahead` result.
++///
++/// When the requested pipeline succeeded and the companion failed with a permanent Vulkan
++/// refusal, the companion cell has already cached that refusal; keep the requested pipeline
++/// usable rather than discarding it and poisoning the requested cell. Transient companion
++/// errors discard the requested handle and return the error so both cells may retry.
++pub(crate) fn combine_companion(
++    primary: Result<vk::Pipeline, Error>,
++    companion: Result<(), Error>,
++    discard: impl FnOnce(vk::Pipeline),
++) -> Result<vk::Pipeline, Error> {
++    match (primary, companion) {
++        (Ok(pipeline), Ok(())) => Ok(pipeline),
++        (Ok(pipeline), Err(error)) if permanent_failure(&error).is_some() => Ok(pipeline),
++        (Ok(pipeline), Err(error)) => {
++            discard(pipeline);
++            Err(error)
++        }
++        (Err(error), _) => Err(error),
 +    }
 +}
 +
@@ -111,7 +136,7 @@ index f120d0e4a39d11c88422627b84d2cfed12dcf30d..41d8c1b20ad92e41941f2dd5a3b3ff80
              return Ok(None);
          }
          *making = true;
-@@ -1132,17 +1162,18 @@ impl Main {
+@@ -1132,17 +1184,18 @@ impl Main {
          Ok(Some(host_time().saturating_sub(began)))
      }
  
@@ -135,7 +160,7 @@ index f120d0e4a39d11c88422627b84d2cfed12dcf30d..41d8c1b20ad92e41941f2dd5a3b3ff80
          }
          let began = host_time();
          let pipeline = self.waited(make)?;
-@@ -1156,8 +1187,8 @@ impl Main {
+@@ -1156,8 +1209,8 @@ impl Main {
          &self,
          make: impl FnOnce() -> Result<vk::Pipeline, Error>,
      ) -> Result<vk::Pipeline, Error> {
@@ -146,7 +171,7 @@ index f120d0e4a39d11c88422627b84d2cfed12dcf30d..41d8c1b20ad92e41941f2dd5a3b3ff80
          }
          let mut making = lock(&self.making);
          while *making {
-@@ -1170,27 +1201,37 @@ impl Main {
+@@ -1170,27 +1223,37 @@ impl Main {
              });
              making = (self.ended.wait(making)).unwrap_or_else(PoisonError::into_inner);
          }
@@ -193,8 +218,85 @@ index f120d0e4a39d11c88422627b84d2cfed12dcf30d..41d8c1b20ad92e41941f2dd5a3b3ff80
      }
  }
  
+@@ -2883,15 +2946,27 @@ impl RenderCompiled {
+         let primary = (
+             self.class(vk::PrimitiveTopology::TRIANGLE_LIST),
+             &cells.primary,
++            self.bare.as_ref().map(|b| &b.cells.primary),
+         );
+-        let named = self.named.map(|list| (list, &cells.named));
++        let named = self.named.map(|list| {
++            (
++                list,
++                &cells.named,
++                self.bare.as_ref().map(|b| &b.cells.named),
++            )
++        });
+         let mut failed = None;
+-        for (class, main) in std::iter::once(primary).chain(named) {
++        for (class, main, bare_main) in std::iter::once(primary).chain(named) {
+             match main.make_ahead(|| self.make_formed(class, Raster::default(), true)) {
+                 Ok(Some(nanos)) => self.core.counters.finished(nanos),
+                 Ok(None) => {}
+                 Err(error) => failed = failed.or(Some(error)),
+             }
++            // A permanent refusal of the companion form stays cached on its own cell without
++            // discarding a working requested form; still report it from finish_pipeline.
++            if let Some(Err(error)) = bare_main.and_then(Main::resolved) {
++                failed = failed.or(Some(error));
++            }
+         }
+         match failed {
+             Some(error) => {
+@@ -3143,13 +3218,9 @@ impl RenderCompiled {
+             return Ok(plain);
+         };
+         let make = || self.make_twin(class, raster, inputs);
+-        match self.ahead(cells, (class, raster), make) {
+-            Ok(()) => Ok(plain),
+-            Err(error) => {
+-                (self.core.reaper).give(Job::Free(Free::Pipeline(plain)));
+-                Err(error)
+-            }
+-        }
++        combine_companion(Ok(plain), self.ahead(cells, (class, raster), make), |p| {
++            (self.core.reaper).give(Job::Free(Free::Pipeline(p)));
++        })
+     }
+ 
+     /// [`make_twinned`](Self::make_twinned) of the form `inputs` names, and, on a device without
+@@ -3160,8 +3231,9 @@ impl RenderCompiled {
+     /// other form's runs on one helper thread that lives only for this make, beside this form's
+     /// on the calling thread, and the make takes as long as the longer of the two. Where the
+     /// helper cannot start, the calling thread makes the other form after its own. Where the
+-    /// other's fails, this form's is given back and the error answered; where this form's fails,
+-    /// the other's stays in its cell.
++    /// other's fails permanently, that refusal stays cached on the other form's cell without
++    /// discarding a working requested form; where it fails transiently, this form's is given back
++    /// and the error answered. Where this form's fails, the other's stays in its cell.
+     fn make_formed(
+         &self,
+         class: vk::PrimitiveTopology,
+@@ -3188,14 +3260,9 @@ impl RenderCompiled {
+             };
+             (made, other)
+         });
+-        match (made, other) {
+-            (Ok(made), Ok(())) => Ok(made),
+-            (Ok(made), Err(error)) => {
+-                (self.core.reaper).give(Job::Free(Free::Pipeline(made)));
+-                Err(error)
+-            }
+-            (Err(error), _) => Err(error),
+-        }
++        combine_companion(made, other, |p| {
++            (self.core.reaper).give(Job::Free(Free::Pipeline(p)));
++        })
+     }
+ 
+     /// `make`, one form's make of a make of both ([`make_formed`](Self::make_formed)), for the
 diff --git a/crates/metal2vulkan-runtime/src/tests/main_cells.rs b/crates/metal2vulkan-runtime/src/tests/main_cells.rs
-index 6527e48844a2acb16587c6b63fd1e5c49d88972d..61bc7e7c25d100085ba03f2c3764026e9b4fde66 100644
+index 6527e48844a2acb16587c6b63fd1e5c49d88972d..9b7dcda9c9a69c97a4e277d14cb67fd331e32b2d 100644
 --- a/crates/metal2vulkan-runtime/src/tests/main_cells.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/main_cells.rs
 @@ -2,10 +2,12 @@
@@ -214,7 +316,16 @@ index 6527e48844a2acb16587c6b63fd1e5c49d88972d..61bc7e7c25d100085ba03f2c3764026e
  //! - A draw that meets a finish's make in flight makes nothing itself: it waits for that make and
  //!   takes its pipeline, and a second finish meanwhile makes nothing.
  //! - A draw that waits for another's make in flight, which then fails, is not left waiting: it
-@@ -141,3 +143,69 @@ fn a_draw_that_waited_for_a_make_that_failed_makes_the_pipeline_itself() {
+@@ -13,7 +15,7 @@
+ //!   content's other pipelines (`Cells::later` in `crate::render`) count theirs.
+ 
+ use crate::counters::{Counters, FirstUse};
+-use crate::render::{Main, WAITING};
++use crate::render::{combine_companion, Main, WAITING};
+ use crate::Error;
+ use ash::vk;
+ use ash::vk::Handle;
+@@ -141,3 +143,152 @@ fn a_draw_that_waited_for_a_make_that_failed_makes_the_pipeline_itself() {
          "the second draw's wait, at its own site; the failed make's none"
      );
  }
@@ -283,4 +394,87 @@ index 6527e48844a2acb16587c6b63fd1e5c49d88972d..61bc7e7c25d100085ba03f2c3764026e
 +    assert!(is_refused(&first));
 +    assert!(is_refused(&second));
 +    assert_eq!(counters.metrics().first_use_unfinished_waits, 0);
++}
++
++#[test]
++fn a_companions_permanent_refusal_does_not_poison_a_working_variant() {
++    let counters = Counters::new();
++    let primary = Main::default();
++    let companion = Main::default();
++    let pipeline = vk::Pipeline::from_raw(21);
++    let mut discarded = false;
++
++    let first = primary.pipeline(&counters, FirstUse::Unfinished, || {
++        let other = companion.make_ahead(refused).map(drop);
++        combine_companion(Ok(pipeline), other, |_| discarded = true)
++    });
++    assert_eq!(first.ok(), Some(pipeline));
++    assert!(!discarded, "working primary must not be discarded");
++
++    let again = primary.pipeline(&counters, FirstUse::Unfinished, || {
++        panic!("working primary must stay cached")
++    });
++    assert_eq!(again.ok(), Some(pipeline));
++
++    let comp = companion.pipeline(&counters, FirstUse::Unfinished, || {
++        panic!("refused companion must stay cached")
++    });
++    assert!(is_refused(&comp));
++}
++
++#[test]
++fn a_primary_permanent_refusal_keeps_a_working_companion_usable() {
++    let counters = Counters::new();
++    let primary = Main::default();
++    let companion = Main::default();
++    let comp_pipeline = vk::Pipeline::from_raw(22);
++
++    let first = primary.pipeline(&counters, FirstUse::Unfinished, || {
++        let other = companion.make_ahead(|| Ok(comp_pipeline)).map(drop);
++        combine_companion(refused(), other, |_| panic!("nothing to discard"))
++    });
++    assert!(is_refused(&first));
++
++    let again = primary.pipeline(&counters, FirstUse::Unfinished, || {
++        panic!("refused primary must stay cached")
++    });
++    assert!(is_refused(&again));
++
++    let comp = companion.pipeline(&counters, FirstUse::Unfinished, || {
++        panic!("working companion must stay cached")
++    });
++    assert_eq!(comp.ok(), Some(comp_pipeline));
++}
++
++#[test]
++fn a_companions_transient_failure_discards_primary_and_allows_retry() {
++    let counters = Counters::new();
++    let primary = Main::default();
++    let companion = Main::default();
++    let p1 = vk::Pipeline::from_raw(31);
++    let p2 = vk::Pipeline::from_raw(32);
++    let c2 = vk::Pipeline::from_raw(33);
++    let mut discarded = false;
++
++    let first = primary.pipeline(&counters, FirstUse::Unfinished, || {
++        let other = companion.make_ahead(failed).map(drop);
++        combine_companion(Ok(p1), other, |p| {
++            assert_eq!(p, p1);
++            discarded = true;
++        })
++    });
++    assert!(is_failed(&first));
++    assert!(discarded, "transient companion failure discards primary");
++
++    let second = primary.pipeline(&counters, FirstUse::Unfinished, || {
++        let other = companion.make_ahead(|| Ok(c2)).map(drop);
++        combine_companion(Ok(p2), other, |_| panic!("retry succeeded"))
++    });
++    assert_eq!(second.ok(), Some(p2));
++    assert_eq!(
++        companion
++            .pipeline(&counters, FirstUse::Unfinished, || panic!("cached"))
++            .ok(),
++        Some(c2)
++    );
 +}
