@@ -1,0 +1,250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: burugou05-wq <268155208+burugou05-wq@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 21:05:58 +0900
+Subject: [PATCH] Runtime: cache permanent graphics pipeline creation failures
+
+When vkCreateGraphicsPipelines returns a permanent refusal (such as
+VK_ERROR_UNKNOWN from a driver compiler rejection or a faulted compile
+caught by driver_guard), Main previously kept nothing and retried the
+driver call on every subsequent draw.
+
+On Galaxy S26 (Adreno 840), browsing apple.com in Chromium caused
+blitDepthStencilFS (colors [97], depth/stencil 130) to fail with
+VK_ERROR_UNKNOWN and be retried 184 times, contributing to severe frame
+drops (~5-6 fps).
+
+Cache non-transient Error::Vulkan results in Main while leaving transient
+errors (ERROR_OUT_OF_HOST_MEMORY, ERROR_OUT_OF_DEVICE_MEMORY,
+ERROR_DEVICE_LOST) and non-Vulkan errors uncached so they are still
+retried.
+
+Signed-off-by: burugou05-wq <268155208+burugou05-wq@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/render.rs     | 85 +++++++++++++------
+ .../src/tests/main_cells.rs                   | 66 ++++++++++++++
+ 2 files changed, 127 insertions(+), 24 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index f120d0e4a39d11c88422627b84d2cfed12dcf30d..e8647ce58d3b76d0a5d8a0c164229655c3d7518b 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -996,13 +996,13 @@ impl Bare {
+ /// The cell of one of a content's `VkPipeline`s: a main one ([`Cells::primary`],
+ /// [`Cells::named`]), made by a state's [`RenderPipelineState::finish_pipeline`] call or by the
+ /// first draw that needs it, or another ([`Cells::later`]), made by the first draw that takes it;
+-/// a draw that meets a make in flight waits for it. It is made by one thread at a time; a make
+-/// that failed keeps nothing, and the next call or draw, a draw that waited for it included,
+-/// makes it again.
++/// a draw that meets a make in flight waits for it. It is made by one thread at a time; a transient
++/// failure keeps nothing so the next call or draw tries again, while a permanent Vulkan creation
++/// refusal is kept so draws do not re-submit a pipeline the driver refuses.
+ #[derive(Default)]
+ pub(crate) struct Main {
+-    /// The pipeline once made, which a draw reads with no lock.
+-    made: OnceLock<vk::Pipeline>,
++    /// The pipeline once made, or a permanent Vulkan creation refusal, which a draw reads with no lock.
++    made: OnceLock<Result<vk::Pipeline, (&'static str, vk::Result)>>,
+     /// Whether a thread is making it.
+     making: Mutex<bool>,
+     /// Signalled when a make ends, made or failed: a draw waiting for it looks again.
+@@ -1105,15 +1105,41 @@ impl Drop for Making<'_> {
+     }
+ }
+ 
++/// Returns the `(call, result)` of a Vulkan creation refusal that should be cached on a [`Main`]
++/// cell rather than retried on every draw. Transient errors (out of memory or a lost device) and
++/// non-Vulkan errors return `None`.
++fn permanent_failure(error: &Error) -> Option<(&'static str, vk::Result)> {
++    match *error {
++        Error::Vulkan { call, result }
++            if !matches!(
++                result,
++                vk::Result::ERROR_OUT_OF_HOST_MEMORY
++                    | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
++                    | vk::Result::ERROR_DEVICE_LOST
++            ) =>
++        {
++            Some((call, result))
++        }
++        _ => None,
++    }
++}
++
+ impl Main {
+     /// The pipeline, where it is made.
+     fn get(&self) -> Option<vk::Pipeline> {
+-        self.made.get().copied()
++        self.made.get().and_then(|r| r.ok())
++    }
++
++    /// The resolved outcome, where the pipeline was made or permanently refused.
++    fn resolved(&self) -> Option<Result<vk::Pipeline, Error>> {
++        self.made
++            .get()
++            .map(|r| r.map_err(|(call, result)| Error::Vulkan { call, result }))
+     }
+ 
+-    /// Makes the pipeline with `make` on the calling thread, where it is neither made nor being
++    /// Makes the pipeline with `make` on the calling thread, where it is neither resolved nor being
+     /// made: its nanoseconds where this made it, none where it did not need to, or the make's
+-    /// error, which keeps nothing.
++    /// error (permanent Vulkan refusals are kept; transient failures keep nothing).
+     pub(crate) fn make_ahead(
+         &self,
+         make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+@@ -1132,17 +1158,18 @@ impl Main {
+         Ok(Some(host_time().saturating_sub(began)))
+     }
+ 
+-    /// The pipeline: read with no lock where it is made; else waited for where another thread is
+-    /// making it, and made with `make` on the calling thread where none is or that make failed. A
+-    /// call that did not find it made is a first-use wait at `site`.
++    /// The pipeline: read with no lock where it is made or permanently refused; else waited for
++    /// where another thread is making it, and made with `make` on the calling thread where none is
++    /// or that make failed transiently. A call that did not find it resolved is a first-use wait at
++    /// `site`.
+     pub(crate) fn pipeline(
+         &self,
+         counters: &Counters,
+         site: FirstUse,
+         make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+     ) -> Result<vk::Pipeline, Error> {
+-        if let Some(pipeline) = self.get() {
+-            return Ok(pipeline);
++        if let Some(resolved) = self.resolved() {
++            return resolved;
+         }
+         let began = host_time();
+         let pipeline = self.waited(make)?;
+@@ -1156,8 +1183,8 @@ impl Main {
+         &self,
+         make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+     ) -> Result<vk::Pipeline, Error> {
+-        if let Some(pipeline) = self.get() {
+-            return Ok(pipeline);
++        if let Some(resolved) = self.resolved() {
++            return resolved;
+         }
+         let mut making = lock(&self.making);
+         while *making {
+@@ -1170,27 +1197,37 @@ impl Main {
+             });
+             making = (self.ended.wait(making)).unwrap_or_else(PoisonError::into_inner);
+         }
+-        let made = self.get();
+-        if made.is_none() {
++        let resolved = self.resolved();
++        if resolved.is_none() {
+             *making = true;
+         }
+         drop(making);
+-        match made {
+-            Some(pipeline) => Ok(pipeline),
++        match resolved {
++            Some(result) => result,
+             None => self.make(make),
+         }
+     }
+ 
+-    /// Runs `make`, the cell marked as being made by the caller, and keeps what it made.
++    /// Runs `make`, the cell marked as being made by the caller, and keeps what it made (or a
++    /// permanent Vulkan refusal).
+     fn make(
+         &self,
+         make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+     ) -> Result<vk::Pipeline, Error> {
+         let _making = Making(self);
+-        let pipeline = make()?;
+-        // Only the thread that marked the cell sets it, and it was empty when marked.
+-        let _ = self.made.set(pipeline);
+-        Ok(pipeline)
++        match make() {
++            Ok(pipeline) => {
++                // Only the thread that marked the cell sets it, and it was empty when marked.
++                let _ = self.made.set(Ok(pipeline));
++                Ok(pipeline)
++            }
++            Err(error) => {
++                if let Some(failure) = permanent_failure(&error) {
++                    let _ = self.made.set(Err(failure));
++                }
++                Err(error)
++            }
++        }
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/main_cells.rs b/crates/metal2vulkan-runtime/src/tests/main_cells.rs
+index 6527e48844a2acb16587c6b63fd1e5c49d88972d..5846d458ba3967db55c4d8dc0cc7d0d19f38a80e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/main_cells.rs
++++ b/crates/metal2vulkan-runtime/src/tests/main_cells.rs
+@@ -141,3 +141,69 @@ fn a_draw_that_waited_for_a_make_that_failed_makes_the_pipeline_itself() {
+         "the second draw's wait, at its own site; the failed make's none"
+     );
+ }
++
++fn refused() -> Result<vk::Pipeline, Error> {
++    Err(Error::Vulkan {
++        call: "vkCreateGraphicsPipelines",
++        result: vk::Result::ERROR_UNKNOWN,
++    })
++}
++
++fn is_refused<T>(made: &Result<T, Error>) -> bool {
++    matches!(
++        made,
++        Err(Error::Vulkan {
++            call: "vkCreateGraphicsPipelines",
++            result: vk::Result::ERROR_UNKNOWN,
++        })
++    )
++}
++
++#[test]
++fn a_permanent_driver_refusal_is_cached_and_not_retried() {
++    let counters = Counters::new();
++    let main = Main::default();
++    assert!(is_refused(&main.pipeline(&counters, FirstUse::Unfinished, refused)));
++    assert_eq!(counters.metrics().first_use_unfinished_waits, 0);
++    let again = main.pipeline(&counters, FirstUse::Unfinished, || {
++        panic!("a permanently refused pipeline is not made again")
++    });
++    assert!(is_refused(&again));
++    assert_eq!(counters.metrics().first_use_unfinished_waits, 0);
++    let finish = main.make_ahead(|| panic!("a permanently refused pipeline is not made again"));
++    assert_eq!(finish.ok(), Some(None));
++}
++
++#[test]
++fn a_draw_waiting_on_a_permanent_refusal_receives_the_error_without_retrying() {
++    let counters = Counters::new();
++    let main = Main::default();
++    let (started, start) = mpsc::channel();
++    let (waits, waiting) = mpsc::channel();
++    let (main, counters) = (&main, &counters);
++    let (first, second) = std::thread::scope(|scope| {
++        let first = scope.spawn(move || {
++            main.pipeline(counters, FirstUse::Unfinished, || {
++                started.send(()).expect("the test's channel");
++                (waiting.recv_timeout(Duration::from_secs(10))).expect("the second draw waits");
++                refused()
++            })
++        });
++        start.recv().expect("the first draw's make began");
++        let second = scope.spawn(move || {
++            WAITING.set(Some(waits));
++            let res = main.pipeline(counters, FirstUse::Unfinished, || {
++                panic!("a waiter must not retry a permanent refusal")
++            });
++            WAITING.set(None);
++            res
++        });
++        (
++            first.join().expect("the first draw"),
++            second.join().expect("the second draw"),
++        )
++    });
++    assert!(is_refused(&first));
++    assert!(is_refused(&second));
++    assert_eq!(counters.metrics().first_use_unfinished_waits, 0);
++}
