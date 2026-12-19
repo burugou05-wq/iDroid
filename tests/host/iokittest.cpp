@@ -949,6 +949,8 @@ static void test_gpu_pci_ids() {
   if (parent == ~0ull) return;
 
   std::string reply;
+  expect("GPU parent class", ask(2800, static_cast<uint32_t>(parent), "", &reply), 0);
+  expect("GPU parent class is AppleARMIODevice", cstrFrom(reply) == "AppleARMIODevice", 1);
   expect("GPU parent vendor-id", ask(2812, static_cast<uint32_t>(parent), ask_vendor, &reply), 0);
   expect("GPU parent vendor-id bytes",
          reply.size() >= 8 && u32At(reply, 0) == 4 && u32At(reply, 4) == 0x5143u, 1);
@@ -962,8 +964,15 @@ static void test_gpu_pci_ids() {
   const auto hid = ask_port(2802, mig::Kobj::kIoIterator, hiter);
   if (hid != ~0ull) {
     constexpr int32_t noResources = static_cast<int32_t>(0xe00002be);
+    constexpr int32_t notFound = static_cast<int32_t>(0xe00002f0);
     expect("sibling IOHIDResource lacks vendor-id",
            ask(2812, static_cast<uint32_t>(hid), ask_vendor, &reply), noResources);
+    std::string search_vendor;
+    putCStr(search_vendor, "IOService");
+    putCStr(search_vendor, "vendor-id");
+    put32(search_vendor, 3);  // kIORegistryIterateRecursively | kIORegistryIterateParents
+    expect("sibling IOHIDResource upward search lacks vendor-id",
+           ask(2879, static_cast<uint32_t>(hid), search_vendor, &reply), notFound);
   }
 }
 
