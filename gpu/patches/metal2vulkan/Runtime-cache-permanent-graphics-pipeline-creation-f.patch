@@ -13,19 +13,21 @@ blitDepthStencilFS (colors [97], depth/stencil 130) to fail with
 VK_ERROR_UNKNOWN and be retried 184 times, contributing to severe frame
 drops (~5-6 fps).
 
-Cache non-transient Error::Vulkan results in Main while leaving transient
-errors (ERROR_OUT_OF_HOST_MEMORY, ERROR_OUT_OF_DEVICE_MEMORY,
+Cache non-transient Error::Vulkan results in Main (returning them from
+draws, waiters, and make_ahead) while leaving transient errors
+(ERROR_OUT_OF_HOST_MEMORY, ERROR_OUT_OF_DEVICE_MEMORY,
 ERROR_DEVICE_LOST) and non-Vulkan errors uncached so they are still
 retried.
 
+Upstream-Status: Pending
 Signed-off-by: burugou05-wq <268155208+burugou05-wq@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/src/render.rs     | 85 +++++++++++++------
- .../src/tests/main_cells.rs                   | 66 ++++++++++++++
- 2 files changed, 127 insertions(+), 24 deletions(-)
+ crates/metal2vulkan-runtime/src/render.rs     | 97 +++++++++++++------
+ .../src/tests/main_cells.rs                   | 76 ++++++++++++++-
+ 2 files changed, 141 insertions(+), 32 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index f120d0e4a39d11c88422627b84d2cfed12dcf30d..e8647ce58d3b76d0a5d8a0c164229655c3d7518b 100644
+index f120d0e4a39d11c88422627b84d2cfed12dcf30d..41d8c1b20ad92e41941f2dd5a3b3ff80dcae26f4 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -996,13 +996,13 @@ impl Bare {
@@ -47,7 +49,7 @@ index f120d0e4a39d11c88422627b84d2cfed12dcf30d..e8647ce58d3b76d0a5d8a0c164229655
      /// Whether a thread is making it.
      making: Mutex<bool>,
      /// Signalled when a make ends, made or failed: a draw waiting for it looks again.
-@@ -1105,15 +1105,41 @@ impl Drop for Making<'_> {
+@@ -1105,24 +1105,54 @@ impl Drop for Making<'_> {
      }
  }
  
@@ -85,14 +87,31 @@ index f120d0e4a39d11c88422627b84d2cfed12dcf30d..e8647ce58d3b76d0a5d8a0c164229655
      }
  
 -    /// Makes the pipeline with `make` on the calling thread, where it is neither made nor being
-+    /// Makes the pipeline with `make` on the calling thread, where it is neither resolved nor being
-     /// made: its nanoseconds where this made it, none where it did not need to, or the make's
+-    /// made: its nanoseconds where this made it, none where it did not need to, or the make's
 -    /// error, which keeps nothing.
-+    /// error (permanent Vulkan refusals are kept; transient failures keep nothing).
++    /// Makes the pipeline with `make` on the calling thread, where it is neither resolved nor being
++    /// made: its nanoseconds where this made it, `None` where it is already made or another thread
++    /// is making it, or the error (permanent Vulkan refusals are cached and returned immediately;
++    /// transient failures keep nothing).
      pub(crate) fn make_ahead(
          &self,
          make: impl FnOnce() -> Result<vk::Pipeline, Error>,
-@@ -1132,17 +1158,18 @@ impl Main {
+     ) -> Result<Option<u64>, Error> {
+-        if self.made.get().is_some() {
+-            return Ok(None);
++        if let Some(resolved) = self.resolved() {
++            return resolved.map(|_| None);
+         }
+         let mut making = lock(&self.making);
+-        if *making || self.made.get().is_some() {
++        if let Some(resolved) = self.resolved() {
++            return resolved.map(|_| None);
++        }
++        if *making {
+             return Ok(None);
+         }
+         *making = true;
+@@ -1132,17 +1162,18 @@ impl Main {
          Ok(Some(host_time().saturating_sub(began)))
      }
  
@@ -116,7 +135,7 @@ index f120d0e4a39d11c88422627b84d2cfed12dcf30d..e8647ce58d3b76d0a5d8a0c164229655
          }
          let began = host_time();
          let pipeline = self.waited(make)?;
-@@ -1156,8 +1183,8 @@ impl Main {
+@@ -1156,8 +1187,8 @@ impl Main {
          &self,
          make: impl FnOnce() -> Result<vk::Pipeline, Error>,
      ) -> Result<vk::Pipeline, Error> {
@@ -127,7 +146,7 @@ index f120d0e4a39d11c88422627b84d2cfed12dcf30d..e8647ce58d3b76d0a5d8a0c164229655
          }
          let mut making = lock(&self.making);
          while *making {
-@@ -1170,27 +1197,37 @@ impl Main {
+@@ -1170,27 +1201,37 @@ impl Main {
              });
              making = (self.ended.wait(making)).unwrap_or_else(PoisonError::into_inner);
          }
@@ -175,10 +194,27 @@ index f120d0e4a39d11c88422627b84d2cfed12dcf30d..e8647ce58d3b76d0a5d8a0c164229655
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/tests/main_cells.rs b/crates/metal2vulkan-runtime/src/tests/main_cells.rs
-index 6527e48844a2acb16587c6b63fd1e5c49d88972d..5846d458ba3967db55c4d8dc0cc7d0d19f38a80e 100644
+index 6527e48844a2acb16587c6b63fd1e5c49d88972d..61bc7e7c25d100085ba03f2c3764026e9b4fde66 100644
 --- a/crates/metal2vulkan-runtime/src/tests/main_cells.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/main_cells.rs
-@@ -141,3 +141,69 @@ fn a_draw_that_waited_for_a_make_that_failed_makes_the_pipeline_itself() {
+@@ -2,10 +2,12 @@
+ //! `finish_pipeline` and a draw before it do with it, a driver's create that fails after the
+ //! state's answer included.
+ //!
+-//! - A finish whose make fails keeps nothing. A draw then makes the pipeline itself, a first-use
+-//!   wait on an unfinished pipeline; where its make fails too it answers the driver's error and
+-//!   counts no wait, and the next draw makes it. Once made, a draw reads it and a finish makes
+-//!   nothing.
++//! - A finish whose make fails transiently keeps nothing. A draw then makes the pipeline itself, a
++//!   first-use wait on an unfinished pipeline; where its make fails transiently too it answers the
++//!   driver's error and counts no wait, and the next draw makes it. Once made, a draw reads it and
++//!   a finish makes nothing.
++//! - A permanent Vulkan creation refusal is cached: subsequent draws, waiters, and `make_ahead`
++//!   calls return the cached error immediately without re-invoking the driver or counting waits.
+ //! - A draw that meets a finish's make in flight makes nothing itself: it waits for that make and
+ //!   takes its pipeline, and a second finish meanwhile makes nothing.
+ //! - A draw that waits for another's make in flight, which then fails, is not left waiting: it
+@@ -141,3 +143,69 @@ fn a_draw_that_waited_for_a_make_that_failed_makes_the_pipeline_itself() {
          "the second draw's wait, at its own site; the failed make's none"
      );
  }
@@ -212,7 +248,7 @@ index 6527e48844a2acb16587c6b63fd1e5c49d88972d..5846d458ba3967db55c4d8dc0cc7d0d1
 +    assert!(is_refused(&again));
 +    assert_eq!(counters.metrics().first_use_unfinished_waits, 0);
 +    let finish = main.make_ahead(|| panic!("a permanently refused pipeline is not made again"));
-+    assert_eq!(finish.ok(), Some(None));
++    assert!(is_refused(&finish));
 +}
 +
 +#[test]
