@@ -1025,6 +1025,9 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
     shm::Hold h(g->lock);
     self().dyld = {dyld.all_image_info_addr, dyld.all_image_info_size, false};
     if (notify_exec) {
+      // XNU resets requested suppression policy on exec while keeping task_role inherited
+      // (osfmk/kern/task.c, osfmk/kern/task_policy.c).
+      self().task_suppression = {};
       self().execs++;
       w.add_watchers(self());
       w.bump();

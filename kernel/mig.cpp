@@ -1849,7 +1849,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint32_t info[16] = {};
       switch (flavor) {
         case 1: cnt = 1; info[0] = get_default ? 0 : static_cast<uint32_t>(role); break;  // TASK_CATEGORY_POLICY
-        case 3: {  // TASK_SUPPRESSION_POLICY
+        case 3: {  // TASK_SUPPRESSION_POLICY (XNU osfmk/mach/task_policy_private.h, 16 words)
           cnt = 16;
           if (!get_default) {
             proc::TaskSuppressionPolicy sup{};
@@ -1857,6 +1857,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
               n = r.simple(KERN_INVALID_ARGUMENT);
               return 0;
             }
+            // Field offsets match struct task_suppression_policy in task_policy_private.h.
             info[0] = sup.active ? 1u : 0u;
             info[1] = sup.lowpri_cpu ? 1u : 0u;
             info[2] = static_cast<uint32_t>(sup.timer_throttle);
@@ -1904,6 +1905,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
           n = r.simple(KERN_INVALID_ARGUMENT);
           return 0;
         }
+        // LATENCY_QOS_TIER_0..5 and THROUGHPUT_QOS_TIER_0..5 (XNU osfmk/mach/task_policy.h).
         auto valid_latency_qos = [](int32_t t) {
           return t == 0 || (static_cast<uint32_t>(t) >= 0x00FF0001u &&
                             static_cast<uint32_t>(t) <= 0x00FF0006u);

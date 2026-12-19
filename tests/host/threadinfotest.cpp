@@ -296,8 +296,9 @@ bool region_from_maps_fd(int, uint64_t, Region*) { return false; }
 }  // namespace memobj
 
 namespace identity {
-bool ios() { return true; }
-bool mac() { return false; }
+static bool g_mac = false;
+bool ios() { return !g_mac; }
+bool mac() { return g_mac; }
 }  // namespace identity
 
 namespace iokit {
@@ -1659,26 +1660,31 @@ int main() {
     check(rc == 4, "task_policy_get TASK_SUPPRESSION_POLICY rejects short count");
 
     uint32_t set_info[16] = {1, 2, 0x00FF0003u, 1, 0, 0, 0x00FE0002u, 1, 3};
+    identity::g_mac = false;
     call_set(mig::Kobj::kTask, 3, 16, set_info, &rc);
-    if (identity::mac()) {
-      check(rc == 0, "task_policy_set TASK_SUPPRESSION_POLICY succeeds on macOS");
-      call_get(mig::Kobj::kTask, 3, 16, 0, &rc, &cnt, info, &def);
-      check(rc == 0 && cnt == 16 && info[0] == 1 && info[1] == 1 && info[2] == 0x00FF0003u &&
-                info[3] == 1 && info[6] == 0x00FE0002u && info[7] == 1 && info[8] == 1,
-            "task_policy_get TASK_SUPPRESSION_POLICY round-trips normalized fields");
-      call_get(mig::Kobj::kTask, 3, 16, 1, &rc, &cnt, info, &def);
-      check(rc == 0 && cnt == 16 && def == 1 && info[0] == 0 && info[2] == 0 && info[6] == 0,
-            "task_policy_get TASK_SUPPRESSION_POLICY get_default returns zeros");
-      uint32_t bad_qos[16] = {1, 0, 0x12345678u};
-      call_set(mig::Kobj::kTask, 3, 16, bad_qos, &rc);
-      check(rc == 4, "task_policy_set TASK_SUPPRESSION_POLICY rejects invalid latency QoS");
-      call_set(mig::Kobj::kTask, 3, 15, set_info, &rc);
-      check(rc == 4, "task_policy_set TASK_SUPPRESSION_POLICY rejects short count");
-      call_set(mig::Kobj::kTaskName, 3, 16, set_info, &rc);
-      check(rc == 4, "task_policy_set TASK_SUPPRESSION_POLICY rejects kTaskName");
-    } else {
-      check(rc == 4, "task_policy_set TASK_SUPPRESSION_POLICY rejects non-macOS");
-    }
+    check(rc == 4, "task_policy_set TASK_SUPPRESSION_POLICY rejects non-macOS");
+
+    identity::g_mac = true;
+    call_set(mig::Kobj::kTask, 3, 16, set_info, &rc);
+    check(rc == 0, "task_policy_set TASK_SUPPRESSION_POLICY succeeds on macOS");
+    call_get(mig::Kobj::kTask, 3, 16, 0, &rc, &cnt, info, &def);
+    check(rc == 0 && cnt == 16 && info[0] == 1 && info[1] == 1 && info[2] == 0x00FF0003u &&
+              info[3] == 1 && info[6] == 0x00FE0002u && info[7] == 1 && info[8] == 1,
+          "task_policy_get TASK_SUPPRESSION_POLICY round-trips normalized fields");
+    call_get(mig::Kobj::kTask, 3, 16, 1, &rc, &cnt, info, &def);
+    check(rc == 0 && cnt == 16 && def == 1 && info[0] == 0 && info[2] == 0 && info[6] == 0,
+          "task_policy_get TASK_SUPPRESSION_POLICY get_default returns zeros");
+    uint32_t bad_lat[16] = {1, 0, 0x12345678u};
+    call_set(mig::Kobj::kTask, 3, 16, bad_lat, &rc);
+    check(rc == 4, "task_policy_set TASK_SUPPRESSION_POLICY rejects invalid latency QoS");
+    uint32_t bad_tp[16] = {1, 0, 0, 0, 0, 0, 0x12345678u};
+    call_set(mig::Kobj::kTask, 3, 16, bad_tp, &rc);
+    check(rc == 4, "task_policy_set TASK_SUPPRESSION_POLICY rejects invalid throughput QoS");
+    call_set(mig::Kobj::kTask, 3, 15, set_info, &rc);
+    check(rc == 4, "task_policy_set TASK_SUPPRESSION_POLICY rejects short count");
+    call_set(mig::Kobj::kTaskName, 3, 16, set_info, &rc);
+    check(rc == 4, "task_policy_set TASK_SUPPRESSION_POLICY rejects kTaskName");
+    identity::g_mac = false;
     proc::g_sup_ok = false;
   }
 
