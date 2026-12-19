@@ -273,8 +273,9 @@ int main() {
     pid_t pid = fork();
     if (pid == 0) {
       const char* tmp = getenv("TMPDIR");
+      if (!tmp || !tmp[0]) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
       char path[256];
-      snprintf(path, sizeof path, "%s/gpulock-rec-XXXXXX", tmp ? tmp : "/tmp");
+      snprintf(path, sizeof path, "%s/gpulock-rec-XXXXXX", tmp);
       int fd = mkstemp(path);
       if (fd < 0) _exit(2);
       Record r{};
