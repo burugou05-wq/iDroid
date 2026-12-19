@@ -677,7 +677,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   // task_info flavors (not TASK_DYLD_INFO, special ports, VM ops, or task state changes).
   // mach_port_extract_right on one is KERN_INVALID_TASK, below, as XNU answers.
   if (kind == Kobj::kTaskName && rq.id != gen::MIG_task_info_from_user &&
-      rq.id != gen::MIG_mach_port_extract_right) {
+      rq.id != gen::MIG_mach_port_extract_right && rq.id != gen::MIG_mach_port_peek) {
     n = r.simple(KERN_INVALID_ARGUMENT);
     return 0;
   }
@@ -1595,6 +1595,42 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         return 0;
       }
       n = r.ports(&name, &disp, 1);
+      return 0;
+    }
+    case gen::MIG_mach_port_peek: {
+      // XNU osfmk/mach/mach_port.defs (mach_port_peek, ID 3209),
+      // osfmk/mach/mach_types.defs (mach_msg_trailer_info_t = array[*:68] of char),
+      // and osfmk/mach/message.h (trailer sizes up to MACH_RCV_TRAILER_AUDIT = 52 bytes).
+      // Request: (name, trailer_type, request_seqno, trailer_infoCnt) -> 48 bytes total.
+      // Reply: (request_seqno, msg_size, msg_id, trailer_infoCnt, trailer_info[cnt]).
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 48 || rq.data_size != 16) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (kind != Kobj::kTask) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      uint32_t name = arg<uint32_t>(rq, 0);
+      uint32_t trailer_type = arg<uint32_t>(rq, 4);
+      uint32_t seqno = arg<uint32_t>(rq, 8);
+      uint32_t trailer_cnt = arg<uint32_t>(rq, 12);
+      if (trailer_cnt > 68) trailer_cnt = 68;
+      uint32_t msize = 0;
+      int32_t mid = 0;
+      uint8_t trailer[68] = {};
+      if (int kr = ipc::port_peek(static_cast<int>(rq.kobj_data), rq.kobj_pid, name, trailer_type,
+                                  &seqno, &msize, &mid, trailer, &trailer_cnt)) {
+        n = r.simple(kr);
+        return 0;
+      }
+      uint8_t pl[16 + 68] = {};
+      memcpy(pl + 0, &seqno, 4);
+      memcpy(pl + 4, &msize, 4);
+      memcpy(pl + 8, &mid, 4);
+      memcpy(pl + 12, &trailer_cnt, 4);
+      if (trailer_cnt) memcpy(pl + 16, trailer, trailer_cnt);
+      n = r.simple(KERN_SUCCESS, pl, 16 + trailer_cnt);
       return 0;
     }
     case gen::MIG_mach_vm_read_overwrite:

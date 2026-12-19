@@ -172,6 +172,32 @@ int port_extract_right(int task, int32_t expected_pid, uint32_t name, uint32_t d
   *out_disposition = 16;  // MOVE_RECEIVE
   return 0;
 }
+static int peek_calls = 0;
+static int peek_task = -1;
+static int32_t peek_pid = -1;
+static uint32_t peek_name = 0, peek_ttype = 0, peek_seqno = 0, peek_tcnt = 0;
+static int peek_rc = 0;
+static uint32_t peek_out_seqno = 0, peek_out_msize = 0, peek_out_tcnt = 0;
+static int32_t peek_out_mid = 0;
+static uint8_t peek_out_trailer[68] = {};
+int port_peek(int task, int32_t expected_pid, uint32_t name, uint32_t trailer_type,
+              uint32_t* seqno_io, uint32_t* msg_size_out, int32_t* msg_id_out,
+              uint8_t* trailer_out, uint32_t* trailer_cnt_io) {
+  ++peek_calls;
+  peek_task = task;
+  peek_pid = expected_pid;
+  peek_name = name;
+  peek_ttype = trailer_type;
+  peek_seqno = seqno_io ? *seqno_io : 0;
+  peek_tcnt = trailer_cnt_io ? *trailer_cnt_io : 0;
+  if (peek_rc) return peek_rc;
+  if (seqno_io) *seqno_io = peek_out_seqno;
+  if (msg_size_out) *msg_size_out = peek_out_msize;
+  if (msg_id_out) *msg_id_out = peek_out_mid;
+  if (trailer_out && peek_out_tcnt) memcpy(trailer_out, peek_out_trailer, peek_out_tcnt);
+  if (trailer_cnt_io) *trailer_cnt_io = peek_out_tcnt;
+  return 0;
+}
 static uint32_t test_kobj_port = 0;
 static mig::Kobj test_kobj_kind = mig::Kobj::kNone;
 static uint64_t test_kobj_data = 0;
@@ -1505,6 +1531,109 @@ int main() {
       }
 
       ipc::test_kobj_port = 0;
+    }
+
+    // 9. MIG_mach_port_peek (3209) wire layout and validation
+    // (XNU osfmk/mach/mach_port.defs, mach_types.defs mach_msg_trailer_info_t).
+    {
+      auto call_port_peek = [](mig::Kobj kind, uint64_t kdata, int32_t kpid, uint32_t bits,
+                               uint32_t data_size, uint32_t name, uint32_t ttype, uint32_t seqno,
+                               uint32_t tcnt, uint8_t* reply, uint32_t cap, uint32_t* rsize) {
+        uint8_t body[64] = {};
+        uint8_t ndr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
+        memcpy(body, ndr, 8);
+        memcpy(body + 8, &name, 4);
+        memcpy(body + 12, &ttype, 4);
+        memcpy(body + 16, &seqno, 4);
+        memcpy(body + 20, &tcnt, 4);
+        mig::Request rq{};
+        rq.bits = bits;
+        rq.size = 24 + 8 + data_size;
+        rq.remote = 0x103;
+        rq.local = 0x2003;
+        rq.id = 3209;
+        rq.body = body;
+        rq.kobj_data = kdata;
+        rq.kobj_pid = kpid;
+        if (!mig::parse(rq)) return false;
+        trap::Ctx ctx{};
+        uint64_t notifier = 0;
+        mig::serve(ctx, kind, rq, reply, cap, rsize, &notifier);
+        return *rsize >= 36;
+      };
+
+      uint8_t reply[256] = {};
+      uint32_t rsize = 0;
+      int32_t rc = -1;
+
+      ipc::peek_calls = 0;
+      ipc::peek_rc = 0;
+      ipc::peek_out_seqno = 7;
+      ipc::peek_out_msize = 40;
+      ipc::peek_out_mid = 0x2222;
+      ipc::peek_out_tcnt = 52;
+      memset(ipc::peek_out_trailer, 0, sizeof ipc::peek_out_trailer);
+      uint32_t tr_seq = 7;
+      memcpy(ipc::peek_out_trailer + 8, &tr_seq, 4);
+      check(call_port_peek(mig::Kobj::kTask, 3, 4242, 0, 16, 0x1903, 3u << 24, 0, 100, reply,
+                           sizeof reply, &rsize),
+            "mach_port_peek valid request parses and serves");
+      uint32_t rseq = 0, rmsz = 0, rtcnt = 0, rtseq = 0;
+      int32_t rmid = 0;
+      memcpy(&rc, reply + 32, 4);
+      memcpy(&rseq, reply + 36, 4);
+      memcpy(&rmsz, reply + 40, 4);
+      memcpy(&rmid, reply + 44, 4);
+      memcpy(&rtcnt, reply + 48, 4);
+      memcpy(&rtseq, reply + 52 + 8, 4);
+      check(rc == 0 && rsize == 36 + 16 + 52 && ipc::peek_calls == 1 && ipc::peek_task == 3 &&
+                ipc::peek_pid == 4242 && ipc::peek_name == 0x1903 &&
+                ipc::peek_ttype == (3u << 24) && ipc::peek_seqno == 0 && ipc::peek_tcnt == 68 &&
+                rseq == 7 && rmsz == 40 && rmid == 0x2222 && rtcnt == 52 && rtseq == 7,
+            "mach_port_peek forwards args, clamps trailer_cnt to 68, and returns reply layout");
+
+      ipc::peek_rc = 5;  // KERN_FAILURE
+      check(call_port_peek(mig::Kobj::kTask, 3, 4242, 0, 16, 0x1903, 0, 0, 8, reply, sizeof reply,
+                           &rsize),
+            "mach_port_peek error request serves");
+      memcpy(&rc, reply + 32, 4);
+      check(rc == 5 && rsize == 36 && ipc::peek_calls == 2,
+            "mach_port_peek propagates KERN_FAILURE");
+      ipc::peek_rc = 0;
+
+      // Non-kTask targets return KERN_INVALID_TASK (16) without calling port_peek.
+      check(call_port_peek(mig::Kobj::kThread, 0, 4242, 0, 16, 0x1903, 0, 0, 8, reply, sizeof reply,
+                           &rsize),
+            "mach_port_peek on thread port serves");
+      memcpy(&rc, reply + 32, 4);
+      check(rc == 16 && ipc::peek_calls == 2,
+            "mach_port_peek on thread port returns KERN_INVALID_TASK");
+      check(call_port_peek(mig::Kobj::kTaskName, 3, 4242, 0, 16, 0x1903, 0, 0, 8, reply,
+                           sizeof reply, &rsize),
+            "mach_port_peek on task_name port serves");
+      memcpy(&rc, reply + 32, 4);
+      check(rc == 16 && ipc::peek_calls == 2,
+            "mach_port_peek on task_name port returns KERN_INVALID_TASK");
+
+      // Malformed requests return MIG_BAD_ARGUMENTS (-304) without calling port_peek.
+      check(call_port_peek(mig::Kobj::kTask, 3, 4242, 0, 12, 0x1903, 0, 0, 8, reply, sizeof reply,
+                           &rsize),
+            "mach_port_peek short request serves");
+      memcpy(&rc, reply + 32, 4);
+      check(rc == -304 && ipc::peek_calls == 2,
+            "mach_port_peek rejects short 44-byte request");
+      check(call_port_peek(mig::Kobj::kTask, 3, 4242, 0, 20, 0x1903, 0, 0, 8, reply, sizeof reply,
+                           &rsize),
+            "mach_port_peek oversized request serves");
+      memcpy(&rc, reply + 32, 4);
+      check(rc == -304 && ipc::peek_calls == 2,
+            "mach_port_peek rejects oversized 52-byte request");
+      check(call_port_peek(mig::Kobj::kTask, 3, 4242, 0x80000000u, 16, 0x1903, 0, 0, 8, reply,
+                           sizeof reply, &rsize),
+            "mach_port_peek complex request serves");
+      memcpy(&rc, reply + 32, 4);
+      check(rc == -304 && ipc::peek_calls == 2,
+            "mach_port_peek rejects complex request");
     }
   }
 

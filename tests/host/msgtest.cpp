@@ -3752,6 +3752,198 @@ int main(int argc, char** argv) {
 
     // Ports are fewer than names: fill this task's names with sets, then a child's, until the
     // table itself is full.
+  // mach_port_peek (MIG 3209): non-destructive queue inspection, seqno matching, trailers, errors.
+  {
+    const int me = ipc::current_task();
+    const int32_t mypid = ipc::pid_of_task(me);
+    struct {
+      uint32_t flags;
+      uint32_t qlimit;
+      uint32_t pad;
+    } opts{};
+    opts.flags = 0x2u /*MPO_QLIMIT*/ | 0x10u /*MPO_INSERT_SEND_RIGHT*/;
+    opts.qlimit = 2;
+    int kr = 0;
+    uint32_t p = ipc::port_construct(reinterpret_cast<uint64_t>(&opts), 0, &kr);
+    check(kr == 0 && p != 0, "port_peek: construct qlimit=2 port with send right");
+
+    uint32_t seqno = 0, msize = 0, tcnt = 8;
+    int32_t mid = 0;
+    uint8_t tr[68] = {};
+    check(ipc::port_peek(me, mypid, p, 0, &seqno, &msize, &mid, tr, &tcnt) == 5 /*KERN_FAILURE*/,
+          "port_peek: empty queue returns KERN_FAILURE");
+
+    // Enqueue 2 messages: id=0x1111 (24B simple) and id=0x2222 (32B with 8B body).
+    auto send_msg = [&](uint32_t dest, uint32_t id, uint32_t total_size) -> uint64_t {
+      uint8_t buf[64] = {};
+      uint32_t bits = 19u /*COPY_SEND*/;
+      memcpy(buf + 0, &bits, 4);
+      memcpy(buf + 4, &total_size, 4);
+      memcpy(buf + 8, &dest, 4);
+      memcpy(buf + 20, &id, 4);
+      ipc::MsgArgs a{};
+      a.options = 1u /*MACH_SEND_MSG*/ | 0x10u /*MACH_SEND_TIMEOUT*/;
+      a.bits = bits;
+      a.send_size = total_size;
+      a.remote = dest;
+      a.id = id;
+      a.buf = reinterpret_cast<uint64_t>(buf);
+      a.timeout_ms = 0;
+      trap::Ctx c{};
+      return ipc::mach_msg(c, a);
+    };
+    auto recv_msg = [&](uint32_t rcv, uint32_t* id_out) -> uint64_t {
+      uint8_t buf[128] = {};
+      ipc::MsgArgs a{};
+      a.options = 2u /*MACH_RCV_MSG*/ | 0x100u /*MACH_RCV_TIMEOUT*/;
+      a.rcv_size = sizeof buf;
+      a.rcv_name = rcv;
+      a.buf = reinterpret_cast<uint64_t>(buf);
+      a.timeout_ms = 0;
+      trap::Ctx c{};
+      uint64_t rc = ipc::mach_msg(c, a);
+      if (rc == 0 && id_out) memcpy(id_out, buf + 20, 4);
+      return rc;
+    };
+
+    check(send_msg(p, 0x1111u, 24) == 0 && send_msg(p, 0x2222u, 32) == 0,
+          "port_peek: enqueue two messages");
+
+    // Peek head with seqno=0 and MACH_RCV_TRAILER_NULL (0).
+    seqno = 0;
+    msize = 0;
+    mid = 0;
+    tcnt = 8;
+    memset(tr, 0xaa, sizeof tr);
+    uint32_t t_fmt = 9, t_sz = 9;
+    check(ipc::port_peek(me, mypid, p, 0, &seqno, &msize, &mid, tr, &tcnt) == 0 &&
+              seqno == 0 && msize == 24 && mid == 0x1111 && tcnt == 8,
+          "port_peek: seqno=0 returns first message without dequeuing");
+    memcpy(&t_fmt, tr + 0, 4);
+    memcpy(&t_sz, tr + 4, 4);
+    check(t_fmt == 0 && t_sz == 8, "port_peek: NULL trailer has format 0 and size 8");
+
+    // Repeated peek returns the same message.
+    seqno = 0;
+    msize = 0;
+    mid = 0;
+    tcnt = 8;
+    check(ipc::port_peek(me, mypid, p, 0, &seqno, &msize, &mid, tr, &tcnt) == 0 &&
+              seqno == 0 && mid == 0x1111,
+          "port_peek: repeated peek is non-destructive");
+
+    // Peek second message by exact seqno=1 with MACH_RCV_TRAILER_AUDIT (3 << 24).
+    seqno = 1;
+    msize = 0;
+    mid = 0;
+    tcnt = 52;
+    memset(tr, 0, sizeof tr);
+    check(ipc::port_peek(me, mypid, p, 3u << 24, &seqno, &msize, &mid, tr, &tcnt) == 0 &&
+              seqno == 1 && msize == 32 && mid == 0x2222 && tcnt == 52,
+          "port_peek: seqno=1 returns second message with AUDIT trailer");
+    uint32_t tr_seqno = 0;
+    int32_t tr_pid = -1;
+    memcpy(&tr_seqno, tr + 8, 4);
+    memcpy(&tr_pid, tr + 20 + 20, 4);  // audit token val[5] = pid
+    check(tr_seqno == 1 && tr_pid == mypid,
+          "port_peek: AUDIT trailer reports matching seqno and sender pid");
+
+    // Past queue end fails KERN_FAILURE.
+    seqno = 2;
+    tcnt = 8;
+    check(ipc::port_peek(me, mypid, p, 0, &seqno, &msize, &mid, tr, &tcnt) == 5,
+          "port_peek: seqno past queue end returns KERN_FAILURE");
+
+    // Receive first message, then peek head (now seqno=1, id=0x2222).
+    uint32_t got_id = 0;
+    check(recv_msg(p, &got_id) == 0 && got_id == 0x1111u,
+          "port_peek: first message still dequeued normally");
+    seqno = 0;
+    tcnt = 12;
+    check(ipc::port_peek(me, mypid, p, 1u << 24, &seqno, &msize, &mid, tr, &tcnt) == 0 &&
+              seqno == 1 && msize == 32 && mid == 0x2222 && tcnt == 12,
+          "port_peek: after dequeue, seqno=0 reflects next message");
+    check(recv_msg(p, &got_id) == 0 && got_id == 0x2222u,
+          "port_peek: second message dequeued normally");
+    seqno = 1;
+    tcnt = 8;
+    check(ipc::port_peek(me, mypid, p, 0, &seqno, &msize, &mid, tr, &tcnt) == 5,
+          "port_peek: stale seqno after drain returns KERN_FAILURE");
+
+    // WaitableEvent manual-reset pattern (qlimit=1, non-destructive peek, then drain).
+    opts.qlimit = 1;
+    uint32_t ev = ipc::port_construct(reinterpret_cast<uint64_t>(&opts), 0, &kr);
+    check(kr == 0 && ev != 0 && send_msg(ev, 0x3333u, 24) == 0 &&
+              send_msg(ev, 0x3334u, 24) == 0x10000004u /*MACH_SEND_TIMED_OUT*/,
+          "port_peek: qlimit=1 WaitableEvent coalesces second signal");
+    seqno = 0;
+    tcnt = 8;
+    check(ipc::port_peek(me, mypid, ev, 0, &seqno, &msize, &mid, tr, &tcnt) == 0 &&
+              ipc::port_peek(me, mypid, ev, 0, &seqno, &msize, &mid, tr, &tcnt) == 0,
+          "port_peek: signaled WaitableEvent stays signaled across peeks");
+    check(recv_msg(ev, &got_id) == 0 && got_id == 0x3333u &&
+              ipc::port_peek(me, mypid, ev, 0, &seqno, &msize, &mid, tr, &tcnt) == 5,
+          "port_peek: drained WaitableEvent returns KERN_FAILURE");
+    ipc::port_destroy(me, ev);
+
+    // Error codes and check ordering.
+    tcnt = 8;
+    seqno = 0;
+    check(ipc::port_peek(-1, mypid, p, 0, &seqno, &msize, &mid, tr, &tcnt) == 16 &&
+              ipc::port_peek(me, mypid + 1, p, 0, &seqno, &msize, &mid, tr, &tcnt) == 16,
+          "port_peek: invalid task or mismatched pid returns KERN_INVALID_TASK");
+    check(ipc::port_peek(me, mypid, 0, 0, &seqno, &msize, &mid, tr, &tcnt) == 17 &&
+              ipc::port_peek(me, mypid, 0xffffffffu, 0, &seqno, &msize, &mid, tr, &tcnt) == 17,
+          "port_peek: NULL and DEAD names return KERN_INVALID_RIGHT");
+    // Trailer validation precedes port table lookup (unallocated name 0xdeadbeef).
+    tcnt = 68;
+    check(ipc::port_peek(me, mypid, 0xdeadbeefu, 4u << 24, &seqno, &msize, &mid, tr, &tcnt) == 18 &&
+              ipc::port_peek(me, mypid, 0xdeadbeefu, 8u << 24, &seqno, &msize, &mid, tr, &tcnt) == 18,
+          "port_peek: trailer elements > AUDIT (including bit 3) return KERN_INVALID_VALUE");
+    tcnt = 7;
+    check(ipc::port_peek(me, mypid, 0xdeadbeefu, 0, &seqno, &msize, &mid, tr, &tcnt) == 18,
+          "port_peek: undersized NULL trailer buffer returns KERN_INVALID_VALUE");
+    tcnt = 51;
+    check(ipc::port_peek(me, mypid, 0xdeadbeefu, 3u << 24, &seqno, &msize, &mid, tr, &tcnt) == 18,
+          "port_peek: undersized AUDIT trailer buffer returns KERN_INVALID_VALUE");
+    tcnt = 8;
+    check(ipc::port_peek(me, mypid, 0xdeadbeefu, 0, &seqno, &msize, &mid, tr, &tcnt) == 15,
+          "port_peek: unallocated name returns KERN_INVALID_NAME");
+
+    uint32_t pset = ipc::port_allocate(3 /*PORT_SET*/, &kr);
+    check(kr == 0 && pset &&
+              ipc::port_peek(me, mypid, pset, 0, &seqno, &msize, &mid, tr, &tcnt) == 17,
+          "port_peek: port set returns KERN_INVALID_RIGHT");
+    uint32_t dead = ipc::port_allocate(4 /*DEAD_NAME*/, &kr);
+    check(kr == 0 && dead &&
+              ipc::port_peek(me, mypid, dead, 0, &seqno, &msize, &mid, tr, &tcnt) == 17,
+          "port_peek: dead name returns KERN_INVALID_RIGHT");
+    ipc::port_destroy(me, pset);
+    ipc::port_destroy(me, dead);
+
+    // Send-only right returns KERN_INVALID_RIGHT; cross-task peek via child task works.
+    const int32_t cpid = 613;
+    int child = ipc::task_create_for_spawn(cpid, me);
+    uint32_t ctp = child >= 0 ? ipc::task_port_name(child, cpid) : 0;
+    uint32_t c_recv = 0;
+    check(child >= 0 && ctp && ipc::port_allocate_task(ctp, 1, &c_recv) == 0 && c_recv != 0,
+          "port_peek: allocate receive right in child task");
+    uint32_t sname = 0, sdisp = 0;
+    check(ipc::port_extract_right(child, cpid, c_recv, 20 /*MAKE_SEND*/, &sname, &sdisp) == 0 && sname,
+          "port_peek: extract send right from child");
+    check(ipc::port_peek(me, mypid, sname, 0, &seqno, &msize, &mid, tr, &tcnt) == 17,
+          "port_peek: send-only right returns KERN_INVALID_RIGHT");
+    check(send_msg(sname, 0x4444u, 24) == 0, "port_peek: send message to child port");
+    seqno = 0;
+    tcnt = 8;
+    check(ipc::port_peek(child, cpid, c_recv, 0, &seqno, &msize, &mid, tr, &tcnt) == 0 &&
+              seqno == 0 && msize == 24 && mid == 0x4444,
+          "port_peek: cross-task peek inspects child receive right");
+    ipc::port_deallocate(sname);
+    ipc::task_destroy(child, cpid);
+    ipc::port_destroy(me, p);
+  }
+
     const int32_t cpid = 614;
     int child = ipc::task_create_for_spawn(cpid, me);
     uint32_t ctp = child >= 0 ? ipc::task_port_name(child, cpid) : 0;

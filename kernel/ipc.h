@@ -247,6 +247,11 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
 
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);
+// mach_port_peek (MIG 3209, XNU osfmk/mach/mach_port.defs): inspect a queued message on a
+// receive right in `task` (validated against expected_pid when >= 0) without dequeuing it.
+int port_peek(int task, int32_t expected_pid, uint32_t name, uint32_t trailer_type,
+              uint32_t* seqno_io, uint32_t* msg_size_out, int32_t* msg_id_out,
+              uint8_t* trailer_out, uint32_t* trailer_cnt_io);
 // Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size,
                       uint32_t* out_size, uint32_t* out_member = nullptr,

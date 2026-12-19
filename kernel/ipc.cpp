@@ -4147,6 +4147,72 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member_name) {
   return true;
 }
 
+// XNU osfmk/ipc/mach_port.c (mach_port_peek) and osfmk/ipc/ipc_mqueue.c (ipc_mqueue_peek_locked):
+// inspect a queued message on a receive right without dequeuing it. Only trailer types up to
+// MACH_RCV_TRAILER_AUDIT (3) are allowed.
+int port_peek(int task, int32_t expected_pid, uint32_t name, uint32_t trailer_type,
+              uint32_t* seqno_io, uint32_t* msg_size_out, int32_t* msg_id_out,
+              uint8_t* trailer_out, uint32_t* trailer_cnt_io) {
+  IpcHold h;
+  if (task < 0 || task >= kMaxTasks || !g->tasks[task].used ||
+      (expected_pid >= 0 && g->tasks[task].pid != expected_pid))
+    return 16;  // KERN_INVALID_TASK
+  if (name == 0 || name == kDead) return 17;  // KERN_INVALID_RIGHT
+  const uint32_t elems = (trailer_type >> 24) & 0xfu;
+  static constexpr uint32_t kPeekTrailerSizes[4] = {8, 12, 20, 52};
+  if (elems > 3u || !trailer_cnt_io || *trailer_cnt_io < kPeekTrailerSizes[elems])
+    return 18;  // KERN_INVALID_VALUE
+  const uint32_t need = kPeekTrailerSizes[elems];
+  Entry* e = entry_in(task, name);
+  if (!e) return 15;  // KERN_INVALID_NAME
+  if (e->dead_urefs || e->port == kDead || !e->recv) return 17;  // KERN_INVALID_RIGHT
+  Port& p = g->ports[e->port];
+  if (!p.alive || p.kind != Kind::kNormal || p.recv_task != task)
+    return 17;  // KERN_INVALID_RIGHT
+  if (!p.head || p.count == 0) return 5;  // KERN_FAILURE
+  const uint32_t req_seqno = seqno_io ? *seqno_io : 0;
+  uint32_t match_seqno = 0;
+  uint32_t offset = 0;
+  if (req_seqno == 0) {
+    match_seqno = p.seqno;
+    offset = 0;
+  } else if (req_seqno >= p.seqno && (req_seqno - p.seqno) < p.count) {
+    match_seqno = req_seqno;
+    offset = req_seqno - p.seqno;
+  } else {
+    return 5;  // KERN_FAILURE
+  }
+  const Msg* m = p.head;
+  while (offset-- && m) m = m->next;
+  if (!m) return 5;  // KERN_FAILURE
+  uint8_t tr[52] = {};
+  constexpr uint32_t kTrailerFmt = 0;
+  constexpr uint32_t kMinTrailerSize = 8;
+  memcpy(tr + 0, &kTrailerFmt, 4);
+  memcpy(tr + 4, &kMinTrailerSize, 4);
+  memcpy(tr + 8, &match_seqno, 4);
+  memcpy(tr + 12, &m->sender_uid, 4);
+  memcpy(tr + 16, &m->sender_gid, 4);
+  const int32_t asid = m->sender_asid ? m->sender_asid : 100000;
+  const int32_t audit[8] = {
+      m->sender_auid,
+      static_cast<int32_t>(m->sender_uid),
+      static_cast<int32_t>(m->sender_gid),
+      static_cast<int32_t>(m->sender_ruid),
+      static_cast<int32_t>(m->sender_rgid),
+      m->sender_pid,
+      asid,
+      1,
+  };
+  memcpy(tr + 20, audit, sizeof audit);
+  if (trailer_out) memcpy(trailer_out, tr, need);
+  if (seqno_io) *seqno_io = match_seqno;
+  if (msg_size_out) *msg_size_out = msg_size(m);
+  if (msg_id_out) *msg_id_out = static_cast<int32_t>(m->id);
+  *trailer_cnt_io = need;
+  return 0;
+}
+
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size,
                       uint32_t* out_member, bool* out_more) {
   return receive(name, options, reinterpret_cast<uint8_t*>(buf), size, 0, out_size, out_member,
