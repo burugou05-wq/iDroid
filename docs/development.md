@@ -111,6 +111,33 @@ reports the HTTPS handler without opening a page or changing the default browser
 `reference=` value and pass it as the second argument after restarting the guest to check that
 the old reference resolves before the new lookup. Use the value from the same installation.
 
+### Running commands in a booted macOS guest
+
+When `adb` is connected, prefer `tools/mac-exec.py` over driving Terminal.app via touch or
+keyboard input. It is **opt-in**, requires no Xcode/macOS SDK or APK rebuild, and opens no
+TCP ports: requests and responses pass through `/private/var/tmp/idroid-mac-exec` inside the
+guest root via `adb shell` (using `run-as dev.idroid.panel` when `IDROID_TARGET=app`).
+
+```sh
+# 1. Register the opt-in Aqua LaunchAgent (default) in launchd.plist and reboot macOS:
+IDROID_TARGET=app tools/mac-exec.py install
+
+# 2. Check registration and helper heartbeat:
+IDROID_TARGET=app tools/mac-exec.py status
+
+# 3. Run non-interactive commands inside the logged-in macOS session:
+IDROID_TARGET=app tools/mac-exec.py exec -- sw_vers
+IDROID_TARGET=app tools/mac-exec.py exec --cwd /Applications --shell -- 'ls -la | head'
+
+# 4. Remove the launchd job, helper script, and queue directory when done:
+IDROID_TARGET=app tools/mac-exec.py uninstall
+```
+
+Pass `--session daemon --user root` to `install` if you need a LaunchDaemon that runs before
+login. Commands run non-interactively (no PTY) and forward `stdout`, `stderr`, and the exit
+code. If the helper is not running or takes longer than `--timeout` (default 30 s), `exec`
+exits with status `124` and cleans up its request files.
+
 ## `ikernel` CLI options
 
 Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`, or

@@ -140,6 +140,9 @@ scripts/sym.sh 0x18053efd8          # symbolize guest address against work/fw sh
 - **`launchd` job cache:** this firmware's `launchd` loads jobs **only** from
   `/System/Library/xpc/launchd.plist`. Dropping a plist in `LaunchDaemons` is ignored. Use
   `fwprep job` (or inspect `scripts/test-audio.sh` for temporary one-boot test jobs).
+- **Running commands in a booted macOS guest:** do **not** type commands into Terminal.app
+  over `panel.py` / touch input. When `adb` is connected, use `tools/mac-exec.py` (opt-in,
+  no TCP ports; see [docs/development.md](docs/development.md#running-commands-in-a-booted-macos-guest)).
 - **Code signing:** `dyld` refuses unsigned binaries inside the root; ad hoc signing
   (`codesign -s -`) is enough.
 
