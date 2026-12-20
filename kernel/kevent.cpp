@@ -113,6 +113,7 @@ struct Knote {
 struct Kq {
   bool used;
   bool workq;
+  bool fd_signaled;
   int fd;  // one live descriptor for signal_kq; dup shares the same eventfd
   std::atomic<uint32_t> seq;
   std::atomic<uint32_t> waiters;
@@ -391,6 +392,27 @@ inline void arm_wl_watchdog() {
   }
 }
 
+// Keep q.fd's eventfd counter aligned with (q.active_head != 0) so poll(),
+// select(), and nested kqueues observe XNU's level-triggered kqueue readiness.
+inline void sync_kq_fd(Kq& q) {
+  if (q.workq || q.fd < 0) return;
+  const bool want = q.active_head != 0;
+  if (want == q.fd_signaled) return;
+  if (want) {
+    uint64_t one = 1;
+    ssize_t r;
+    do r = write(q.fd, &one, 8);
+    while (r < 0 && errno == EINTR);
+    if (r == 8) q.fd_signaled = true;
+  } else {
+    uint64_t val;
+    ssize_t r;
+    do r = read(q.fd, &val, 8);
+    while (r < 0 && errno == EINTR);
+    if (r == 8 || (r < 0 && errno == EAGAIN)) q.fd_signaled = false;
+  }
+}
+
 // Intrusive circular doubly-linked active list per Kq: contains all and only
 // knotes with used && !dying && enabled && active, kept in sync under g_lock.
 // Appends at the tail (before active_head) so newly active and re-enabled
@@ -412,6 +434,7 @@ void active_list_add(int i) {
     g_knotes[head - 1].active_prev = id;
   }
   k.in_active = true;
+  if (!head) sync_kq_fd(g_kqs[k.kq]);
 }
 
 void active_list_remove(int i) {
@@ -429,6 +452,16 @@ void active_list_remove(int i) {
   k.active_prev = 0;
   k.active_next = 0;
   k.in_active = false;
+  if (next == id) sync_kq_fd(g_kqs[k.kq]);
+}
+
+void active_list_rotate(int i) {
+  Knote& k = g_knotes[i];
+  if (!k.in_active) return;
+  uint16_t id = static_cast<uint16_t>(i + 1);
+  if (k.active_next == id) return;
+  active_list_remove(i);
+  active_list_add(i);
 }
 
 inline void sync_active(int i) {
@@ -466,8 +499,7 @@ void signal_kq(int kq) {
   if (q.workq) return;  // activate() asks for the right kind of workqueue thread
   q.seq.fetch_add(1, std::memory_order_release);
   if (q.waiters.load(std::memory_order_relaxed) > 0) queue_wake(&q.seq, true);
-  uint64_t one = 1;
-  if (q.fd >= 0) { ssize_t r = write(q.fd, &one, 8); (void)r; }
+  sync_kq_fd(q);
 }
 
 uint32_t g_hook_gen = 0;
@@ -1562,6 +1594,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       const uint64_t key = k.watch_key;
       if (!key) {
         k.active = false;
+        active_list_remove(i);
         return false;
       }
       uint32_t size = 0, member = name;
@@ -1696,8 +1729,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     if (k.used && !k.dying && k.enabled && k.active) {
       // Round-robin: requeue a still-active knote at the tail so level-triggered
       // or multi-message knotes do not starve other pending events.
-      active_list_remove(i);
-      active_list_add(i);
+      active_list_rotate(i);
     } else {
       active_list_remove(i);
     }
@@ -1802,6 +1834,7 @@ void release_queue_fd(int fd) {
     // The last descriptor is gone: a later socket may reuse its number. Don't signal the
     // socket or close it in a forked child. -1 is reserved for workloops and workqueues.
     q.fd = -2;
+    q.fd_signaled = false;
     ++q.active_refs;
     bool dropped_any;
     do {
@@ -1841,6 +1874,7 @@ int workq_kq() {
       if (!g_kqs[i].used) {
         g_kqs[i].used = true;
         g_kqs[i].workq = true;
+        g_kqs[i].fd_signaled = false;
         g_kqs[i].fd = -1;
         g_kqs[i].knote_head = 0;
         g_kqs[i].active_head = 0;
@@ -1943,6 +1977,7 @@ int find_workloop(uint64_t id, bool create) {
       Kq& q = g_kqs[i];
       q.used = true;
       q.workq = false;
+      q.fd_signaled = false;
       q.fd = -1;
       q.knote_head = 0;
       q.active_head = 0;
@@ -2419,6 +2454,7 @@ static void reset_queues(bool exec) {
         if (!q.used) continue;
         q.used = false;
         q.workq = false;
+        q.fd_signaled = false;
         q.fd = -1;
         q.knote_head = 0;
         q.active_head = 0;
@@ -2501,6 +2537,7 @@ trap::Sys kqueue_create() {
       if (fd < 0) return trap::Sys::fail(d::EMFILE_);
       g_kqs[i].used = true;
       g_kqs[i].workq = false;
+      g_kqs[i].fd_signaled = false;
       g_kqs[i].fd = fd;
       g_queue_fds.push_back({fd, i});
       g_kqs[i].knote_head = 0;

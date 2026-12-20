@@ -952,6 +952,116 @@ void test_readd_pins_workloop() {
   check(find_workloop(id, false) < 0, "re-add: empty workloop can be reclaimed again");
 }
 
+int kq_poll_readable(int fd, int timeout_ms = 0) {
+  struct pollfd pfd{fd, POLLIN, 0};
+  int r;
+  do r = poll(&pfd, 1, timeout_ms);
+  while (r < 0 && errno == EINTR);
+  return r > 0 && (pfd.revents & POLLIN) ? 1 : (r == 0 ? 0 : -1);
+}
+
+void test_kq_fd_poll_readiness() {
+  auto kr = kqueue_create();
+  check(!kr.err && kr.v0 > 0, "kq-fd: kqueue_create");
+  int kq_fd = static_cast<int>(kr.v0);
+  int kq = kq_slot_of(kq_fd);
+
+  // Fresh kqueue is not readable.
+  check(kq_poll_readable(kq_fd) == 0, "kq-fd: empty kqueue is not readable");
+
+  // Triggering EVFILT_USER | EV_CLEAR makes kq_fd readable; draining clears it.
+  Event64 u1{1001, EVFILT_USER, EV_ADD | EV_CLEAR, NOTE_TRIGGER, 0, 0, {}};
+  check(kevent64_call(kq_fd, &u1, 1, nullptr, 0, 0) == 0, "kq-fd: add+trigger u1");
+  check_active_invariants(kq, 1, "kq-fd: 1 active after u1");
+  check(kq_poll_readable(kq_fd) == 1, "kq-fd: readable after u1 trigger");
+
+  Event64 out{};
+  check(kevent64_call(kq_fd, nullptr, 0, &out, 1, 0) == 1 && out.ident == 1001,
+        "kq-fd: collect u1");
+  check_active_invariants(kq, 0, "kq-fd: 0 active after u1 drain");
+  check(kq_poll_readable(kq_fd) == 0, "kq-fd: drained after u1 collect");
+
+  // Truncated drain: 2 active -> collect 1 -> still readable -> collect 2nd -> quiet.
+  Event64 u2{1002, EVFILT_USER, EV_ADD | EV_CLEAR, NOTE_TRIGGER, 0, 0, {}};
+  Event64 trig1{1001, EVFILT_USER, 0, NOTE_TRIGGER, 0, 0, {}};
+  Event64 both[2] = {trig1, u2};
+  check(kevent64_call(kq_fd, both, 2, nullptr, 0, 0) == 0, "kq-fd: trigger both");
+  check_active_invariants(kq, 2, "kq-fd: 2 active");
+  check(kq_poll_readable(kq_fd) == 1, "kq-fd: readable with 2 active");
+  check(kevent64_call(kq_fd, nullptr, 0, &out, 1, 0) == 1, "kq-fd: collect first of 2");
+  check_active_invariants(kq, 1, "kq-fd: 1 active after truncated drain");
+  check(kq_poll_readable(kq_fd) == 1, "kq-fd: still readable with 1 active");
+  check(kevent64_call(kq_fd, nullptr, 0, &out, 1, 0) == 1, "kq-fd: collect second of 2");
+  check_active_invariants(kq, 0, "kq-fd: 0 active after full drain");
+  check(kq_poll_readable(kq_fd) == 0, "kq-fd: quiet after full drain");
+
+  // Level-triggered EVFILT_USER stays active and readable across collect, clears on
+  // EV_DISABLE, returns on EV_ENABLE, and clears on EV_DELETE.
+  Event64 lvl{1003, EVFILT_USER, EV_ADD, NOTE_TRIGGER, 0, 0, {}};
+  check(kevent64_call(kq_fd, &lvl, 1, nullptr, 0, 0) == 0, "kq-fd: add level-triggered");
+  check(kq_poll_readable(kq_fd) == 1, "kq-fd: level readable before collect");
+  check(kevent64_call(kq_fd, nullptr, 0, &out, 1, 0) == 1 && out.ident == 1003,
+        "kq-fd: collect level-triggered");
+  check_active_invariants(kq, 1, "kq-fd: level stays active after collect");
+  check(kq_poll_readable(kq_fd) == 1, "kq-fd: level stays readable after rotate");
+
+  Event64 dis{1003, EVFILT_USER, EV_DISABLE, 0, 0, 0, {}};
+  check(kevent64_call(kq_fd, &dis, 1, nullptr, 0, 0) == 0, "kq-fd: disable level");
+  check_active_invariants(kq, 0, "kq-fd: 0 active after disable");
+  check(kq_poll_readable(kq_fd) == 0, "kq-fd: quiet after disable");
+
+  Event64 ena{1003, EVFILT_USER, EV_ENABLE, 0, 0, 0, {}};
+  check(kevent64_call(kq_fd, &ena, 1, nullptr, 0, 0) == 0, "kq-fd: enable level");
+  check_active_invariants(kq, 1, "kq-fd: 1 active after enable");
+  check(kq_poll_readable(kq_fd) == 1, "kq-fd: readable after enable");
+
+  Event64 del{1003, EVFILT_USER, EV_DELETE, 0, 0, 0, {}};
+  check(kevent64_call(kq_fd, &del, 1, nullptr, 0, 0) == 0, "kq-fd: delete level");
+  check_active_invariants(kq, 0, "kq-fd: 0 active after delete");
+  check(kq_poll_readable(kq_fd) == 0, "kq-fd: quiet after delete");
+
+  // Blocking poll() stays asleep while empty and wakes promptly on trigger.
+  struct WaitCtx {
+    int fd;
+    std::atomic<int> result{-99};
+    std::atomic<bool> started{false};
+  } wctx{kq_fd};
+  pthread_t th{};
+  check(pthread_create(&th, nullptr,
+                       [](void* arg) -> void* {
+                         auto* c = static_cast<WaitCtx*>(arg);
+                         c->started.store(true, std::memory_order_release);
+                         c->result.store(kq_poll_readable(c->fd, 2000), std::memory_order_release);
+                         return nullptr;
+                       },
+                       &wctx) == 0,
+        "kq-fd: spawn waiter thread");
+  while (!wctx.started.load(std::memory_order_acquire)) usleep(100);
+  usleep(20000);
+  check(wctx.result.load(std::memory_order_acquire) == -99, "kq-fd: poll blocked while empty");
+  check(kevent64_call(kq_fd, &trig1, 1, nullptr, 0, 0) == 0, "kq-fd: trigger waiter");
+  pthread_join(th, nullptr);
+  check(wctx.result.load(std::memory_order_acquire) == 1, "kq-fd: waiter woke on trigger");
+  check(kevent64_call(kq_fd, nullptr, 0, &out, 1, 0) == 1 && out.ident == 1001,
+        "kq-fd: drain after waiter wake");
+  check(kq_poll_readable(kq_fd) == 0, "kq-fd: quiet after waiter drain");
+
+  // dup() + close original: duplicate fd keeps tracking active/drained state.
+  int duped = dup(kq_fd);
+  check(duped >= 0, "kq-fd: dup");
+  fd_duplicated(kq_fd, duped);
+  fd_closed(kq_fd);
+  close(kq_fd);
+  check(kq_poll_readable(duped) == 0, "kq-fd: dup quiet while empty");
+  check(kevent64_call(duped, &trig1, 1, nullptr, 0, 0) == 0, "kq-fd: trigger on dup");
+  check(kq_poll_readable(duped) == 1, "kq-fd: dup readable after trigger");
+  check(kevent64_call(duped, nullptr, 0, &out, 1, 0) == 1 && out.ident == 1001,
+        "kq-fd: collect on dup");
+  check(kq_poll_readable(duped) == 0, "kq-fd: dup quiet after drain");
+  fd_closed(duped);
+  close(duped);
+}
+
 void test_reset_after_fork() {
   auto kr = kqueue_create();
   check(!kr.err && kr.v0 > 0, "fork-reset: parent kqueue_create");
@@ -989,10 +1099,12 @@ void test_reset_after_fork() {
 
   // Parent's active knote must still be intact and deliverable after child fork/reset.
   check_active_invariants(kq, 1, "fork-reset: parent still active after fork");
+  check(kq_poll_readable(kq_fd) == 1, "fork-reset: parent fd readable after fork");
   Event64 out{};
   check(kevent64_call(kq_fd, nullptr, 0, &out, 1, 0) == 1 && out.ident == 999,
         "fork-reset: parent delivers after fork");
   check_active_invariants(kq, 0, "fork-reset: parent drained");
+  check(kq_poll_readable(kq_fd) == 0, "fork-reset: parent fd quiet after drain");
   fd_closed(kq_fd);
   close(kq_fd);
 }
@@ -1008,6 +1120,7 @@ int main() {
   idroid::kevent::test_workq_and_workloop();
   idroid::kevent::test_ending_workloop_waiter();
   idroid::kevent::test_readd_pins_workloop();
+  idroid::kevent::test_kq_fd_poll_readiness();
   idroid::kevent::test_reset_after_fork();
   if (idroid::kevent::g_failures) return 1;
   puts("keventactivetest: all ok");
