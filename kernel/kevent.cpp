@@ -392,12 +392,20 @@ inline void arm_wl_watchdog() {
   }
 }
 
+// Keep q.fd non-blocking even if guest fcntl(F_SETFL) cleared O_NONBLOCK, so
+// sync_kq_fd() can never block while holding g_lock.
+inline void ensure_kq_nonblock(int fd) {
+  int fl = fcntl(fd, F_GETFL);
+  if (fl >= 0 && !(fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+
 // Keep q.fd's eventfd counter aligned with (q.active_head != 0) so poll(),
 // select(), and nested kqueues observe XNU's level-triggered kqueue readiness.
 inline void sync_kq_fd(Kq& q) {
   if (q.workq || q.fd < 0) return;
   const bool want = q.active_head != 0;
   if (want == q.fd_signaled) return;
+  ensure_kq_nonblock(q.fd);
   if (want) {
     uint64_t one = 1;
     ssize_t r;

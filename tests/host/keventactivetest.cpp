@@ -1046,6 +1046,19 @@ void test_kq_fd_poll_readiness() {
         "kq-fd: drain after waiter wake");
   check(kq_poll_readable(kq_fd) == 0, "kq-fd: quiet after waiter drain");
 
+  // Clearing O_NONBLOCK and externally draining the eventfd must not block sync_kq_fd().
+  check(kevent64_call(kq_fd, &trig1, 1, nullptr, 0, 0) == 0, "kq-fd: trigger before external drain");
+  check(kq_poll_readable(kq_fd) == 1, "kq-fd: readable before external drain");
+  int fl = fcntl(kq_fd, F_GETFL);
+  check(fl >= 0 && fcntl(kq_fd, F_SETFL, fl & ~O_NONBLOCK) == 0, "kq-fd: clear O_NONBLOCK");
+  uint64_t drained = 0;
+  check(read(kq_fd, &drained, sizeof(drained)) == static_cast<ssize_t>(sizeof(drained)),
+        "kq-fd: external drain while active");
+  check(kevent64_call(kq_fd, nullptr, 0, &out, 1, 0) == 1 && out.ident == 1001,
+        "kq-fd: collect after external drain");
+  check((fcntl(kq_fd, F_GETFL) & O_NONBLOCK) != 0, "kq-fd: O_NONBLOCK restored");
+  check(kq_poll_readable(kq_fd) == 0, "kq-fd: quiet after external drain");
+
   // dup() + close original: duplicate fd keeps tracking active/drained state.
   int duped = dup(kq_fd);
   check(duped >= 0, "kq-fd: dup");
